@@ -26,8 +26,8 @@
       }
     }
   </script>
-  <script src="https://unpkg.com/react@18/umd/react.development.js"></script>
-  <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
   <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
   <script src="https://www.gstatic.com/firebasejs/9.22.0/firebase-app-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/9.22.0/firebase-database-compat.js"></script>
@@ -71,11 +71,250 @@ const FIREBASE_CONFIG = {
 };
 
 // ── Constants ───────────────────────────────────────────────────
-const PHASES = {
-  black: { label:'Black Tenting', shortLabel:'Black', dayRequired:2, nightRequired:10, bg:'#111827', text:'#fff', border:'#374151' },
-  blue:  { label:'Blue Tenting',  shortLabel:'Blue',  dayRequired:1, nightRequired:6,  bg:'#012169', text:'#fff', border:'#0736A4' },
-  white: { label:'White / Flex',  shortLabel:'White', dayRequired:1, nightRequired:2,  bg:'#f9fafb', text:'#012169', border:'#d1d5db' },
+
+/* =====================================================================
+   K-Ville Scheduler: 2027 season data + night pairs
+
+   Sources (checked Dec 20, 2026):
+   - 2027 phase dates: The Chronicle, "DSG approves upcoming tenting
+     rules..." (Nov 12, 2026), summarizing the 2027 policy DSG approved.
+   - Headcounts, night hours, grace, checks, P-check format: official
+     Krzyzewskiville Policy 2025-2026. The full 2027 policy is not posted
+     yet, so these are last year's numbers (marked CONFIRM below).
+   - Games: goduke.com 2026-27 men's and women's schedules.
+   ===================================================================== */
+
+const SEASON_2027 = {
+  season: "2027",
+  registrationOpens: "2027-01-01T12:00",        // noon, Jan 1
+  tentingTest: "2027-01-06T21:00",              // only if >80 black tents register in 48 hrs
+  phases: [
+    // Start/end clock times are not in the article yet. 7:00 AM handoffs
+    // match last year's policy. CONFIRM when the 2027 policy posts.
+    { id: "black", name: "Black Tenting", start: "2027-01-10T22:00", end: "2027-01-19T07:00", day: 2, night: 10, color: "#111827" },
+    { id: "blue",  name: "Blue Tenting",  start: "2027-01-19T07:00", end: "2027-01-28T07:00", day: 1, night: 6,  color: "#003087" },
+    { id: "white", name: "White Tenting", start: "2027-01-28T07:00", end: "2027-02-07T07:00", day: 1, night: 2,  color: "#9CA3AF" },
+  ],
+  wellnessWeek: false,                          // no Wellness Week in 2027 (shorter season)
+  uncGame: "2027-02-13T17:30",                  // Duke vs UNC, Cameron
+  pChecks: { count: 5, needed: 3, date: null }, // date TBA. CONFIRM
+  maxTentSize: 12,
 };
+
+// Display styling per phase (badges, cards). Headcounts come from SEASON_2027.
+const PHASE_STYLE = {
+  black: { shortLabel:'Black', bg:'#111827', text:'#fff',    border:'#374151' },
+  blue:  { shortLabel:'Blue',  bg:'#012169', text:'#fff',    border:'#0736A4' },
+  white: { shortLabel:'White', bg:'#f9fafb', text:'#012169', border:'#d1d5db' },
+};
+const PHASES = Object.fromEntries(SEASON_2027.phases.map(p => [p.id, {
+  ...PHASE_STYLE[p.id], label: p.name, dayRequired: p.day, nightRequired: p.night, color: p.color, start: p.start, end: p.end,
+}]));
+
+/* ---------- Night hours (2025-26 policy, CONFIRM for 2027) ----------
+   Sun night through Thu night (Mon-Fri mornings): 1:00 AM - 7:00 AM
+   Fri night and Sat night (Sat/Sun mornings):     2:30 AM - 7:00 AM
+   Everything else is day hours.                                        */
+function isNightMinute(d) {
+  const mins = d.getHours() * 60 + d.getMinutes();
+  const dow = d.getDay(); // 0 Sun ... 6 Sat (this is the MORNING's weekday)
+  const weekendMorning = dow === 6 || dow === 0;
+  const start = weekendMorning ? 150 : 60; // 2:30 AM or 1:00 AM
+  return mins >= start && mins < 420;      // until 7:00 AM
+}
+
+// Live state the helpers read. App calls syncSeasonState(settings) on every
+// render so admin overrides (phase, games, grace, night pairs) take effect.
+const seasonState = { phaseOverride: null, nightPairs: [] };
+
+function phaseAt(d) {
+  if (seasonState.phaseOverride) return SEASON_2027.phases.find(p => p.id === seasonState.phaseOverride) || null;
+  return SEASON_2027.phases.find(p => d >= new Date(p.start) && d < new Date(p.end)) || null;
+}
+
+// Headcount needed at one moment (0 outside the season or during grace).
+function requiredAt(d) {
+  const p = phaseAt(d);
+  if (!p || isGrace(d)) return 0;
+  return isNightMinute(d) ? p.night : p.day;
+}
+
+// Headcount for a whole block = the highest need at any point in it.
+// The app uses 2-hour blocks, and night starts at 1:00 AM on weeknights,
+// so the 12-2 AM block counts as night. Safer than missing a check.
+function requiredForSlot(slotStart, slotHours = 2) {
+  let need = 0;
+  for (let m = 0; m < slotHours * 60; m += 30) {
+    need = Math.max(need, requiredAt(new Date(slotStart.getTime() + m * 60000)));
+  }
+  return need;
+}
+
+/* ---------- Games (Jan 10 - Feb 13, 2027) ----------
+   Grace: 2 hrs before/after HOME games, 1 hr before/after AWAY games,
+   men's and women's. Game length assumed 2 hrs for the "after" window.
+   This is the default list. The admin can edit it (saved as
+   settings.seasonGames).                                                 */
+const GAMES_2027 = [
+  // Men's
+  { id: "g27_m1", team: "MBB", opp: "Stanford",       home: true,  start: "2027-01-13T21:00" },
+  { id: "g27_m2", team: "MBB", opp: "Boston College", home: false, start: "2027-01-16T19:00" },
+  { id: "g27_m3", team: "MBB", opp: "Wake Forest",    home: false, start: "2027-01-20T21:00" },
+  { id: "g27_m4", team: "MBB", opp: "Notre Dame",     home: true,  start: "2027-01-23T14:15" },
+  { id: "g27_m5", team: "MBB", opp: "Clemson",        home: false, start: "2027-01-30T16:00", note: "time listed 4 or 4:30 PM" },
+  { id: "g27_m6", team: "MBB", opp: "Miami",          home: true,  start: "2027-02-01T19:00" },
+  { id: "g27_m7", team: "MBB", opp: "Virginia",       home: false, start: "2027-02-06T18:00", note: "time listed 6 or 6:30 PM" },
+  { id: "g27_m8", team: "MBB", opp: "SMU",            home: false, start: "2027-02-09T21:00", note: "after tenting ends" },
+  { id: "g27_m9", team: "MBB", opp: "North Carolina", home: true,  start: "2027-02-13T17:30", note: "THE game" },
+  // Women's
+  { id: "g27_w1", team: "WBB", opp: "Notre Dame",     home: false, start: "2027-01-10T12:00", note: "before black tenting starts" },
+  { id: "g27_w2", team: "WBB", opp: "Cal",            home: true,  start: "2027-01-14T19:00" },
+  { id: "g27_w3", team: "WBB", opp: "Stanford",       home: true,  start: "2027-01-17T12:00" },
+  { id: "g27_w4", team: "WBB", opp: "Boston College", home: false, start: "2027-01-21T18:00" },
+  { id: "g27_w5", team: "WBB", opp: "Clemson",        home: true,  start: "2027-01-24T12:00" },
+  { id: "g27_w6", team: "WBB", opp: "Florida State",  home: false, start: "2027-01-28T20:00" },
+  { id: "g27_w7", team: "WBB", opp: "North Carolina", home: false, start: "2027-01-31T17:00" },
+  { id: "g27_w8", team: "WBB", opp: "Miami",          home: true,  start: "2027-02-07T14:00", note: "after tenting ends at 7 AM" },
+];
+
+const GAME_LENGTH_HRS = 2;
+function gameLabel(g) { return `${g.team} ${g.home ? "vs" : "@"} ${g.opp}`; }
+function buildGraceWindows(games) {
+  return (games || []).filter(g => g && g.start).map(g => {
+    const s = new Date(g.start);
+    const pad = (g.home ? 2 : 1) * 3600000;
+    return { label: gameLabel(g), from: new Date(s - pad), to: new Date(+s + GAME_LENGTH_HRS * 3600000 + pad), game: g };
+  });
+}
+let graceWindows = buildGraceWindows(GAMES_2027);
+// Admin-added windows (weather, post-check, Head LM discretion) push here.
+const customGrace = [];
+function isGrace(d) {
+  return [...graceWindows, ...customGrace].some(w => d >= w.from && d < w.to);
+}
+
+function seasonGamesFrom(settings) {
+  const g = settings && settings.seasonGames;
+  if (Array.isArray(g)) return g.filter(Boolean);
+  if (g && typeof g === 'object') return Object.values(g).filter(Boolean); // Firebase can return arrays as objects
+  return GAMES_2027;
+}
+function syncSeasonState(settings) {
+  seasonState.phaseOverride = settings && settings.phaseMode === 'manual' && PHASES[settings.currentPhase] ? settings.currentPhase : null;
+  const pairs = settings && settings.nightPairs;
+  // Night pairs are optional: the generator only uses them when the admin turns them on.
+  seasonState.nightPairs = !(settings && settings.nightPairsEnabled) ? [] :
+    Array.isArray(pairs) ? pairs.filter(Boolean) : (pairs && typeof pairs === 'object' ? Object.values(pairs).filter(Boolean) : []);
+  graceWindows = buildGraceWindows(seasonGamesFrom(settings));
+  customGrace.length = 0;
+  ((settings && settings.gracePeriods) || []).forEach(gp => {
+    if (!gp) return;
+    const from = new Date(gp.start), to = new Date(gp.end);
+    if (!isNaN(from) && !isNaN(to)) customGrace.push({ label: gp.reason || 'Grace', from, to });
+  });
+}
+
+/* ---------- Season calendar (for the Calendar tab) ---------- */
+const SEASON_MILESTONES_2027 = [
+  { date: "2027-01-01", label: "Tent registration opens, 12 PM" },
+  { date: "2027-01-06", label: "Tenting test, 9 PM (only if more than 80 tents register)" },
+  { date: "2027-01-10", label: "Black tenting starts" },
+  { date: "2027-01-19", label: "Blue tenting starts" },
+  { date: "2027-01-28", label: "White tenting starts" },
+  { date: "2027-02-07", label: "Tenting ends" },
+  { date: "2027-02-13", label: "Duke vs UNC, 5:30 PM, Cameron" },
+];
+const SEASON_EVENTS_2027 = [
+  ...SEASON_MILESTONES_2027,
+  ...GAMES_2027.map(g => ({ date: g.start.slice(0, 10), label: gameLabel(g) })),
+].sort((a, b) => a.date.localeCompare(b.date));
+
+/* ---------- Rules summary (for the Rules tab) ---------- */
+const RULES_2027 = [
+  "Max 12 people per tent. Headcounts are the same no matter how many are on the roster.",
+  "Black: 2 in tent by day, 10 at night. Blue: 1 by day, 6 at night. White: 1 by day, 2 at night.",
+  "Night hours: Sun-Thu nights 1:00-7:00 AM; Fri and Sat nights 2:30-7:00 AM.",
+  "Checks: bullhorn siren, go to Morton Plaza with Duke Cards. Three warning calls, then 2 minutes.",
+  "Asleep in the tent, in the bathroom, or wearing headphones does not excuse a miss.",
+  "One missed check per phase. A second miss sends the tent to the end of the line.",
+  "Grace: 1 hr after a check; 2 hrs before/after home MBB or WBB games; 1 hr before/after away games; bad weather; Head LM discretion.",
+  "Weather grace: 32°F or colder, over 2 in. of snow, winds over 35 mph, lightning within 6 miles, severe warnings, ice, school closure.",
+  "No generators, space heaters, or propane. Tent and tarps must be store-bought and flame retardant.",
+  "P-Checks: 5 called, each person must make 3 to get a UNC wristband. Misses only affect that person.",
+  "No Wellness Week this year.",
+];
+// Rules whose values come from the 2025-26 policy (marked CONFIRM above).
+const RULES_CONFIRM = new Set([1, 2, 9]);
+
+/* =====================================================================
+   NIGHT PAIRS (optional)
+   Any two members can be linked so the generator puts them on the same
+   night blocks. Works for couples, roommates, or friends.
+     mode "together": only scheduled at night as a pair
+     mode "prefer":   paired when both are free, otherwise solo is fine
+   Day blocks are untouched. Fairness hours still count per person, and
+   the headcount for every block is still met.
+   Pairs are saved as settings.nightPairs = [{ a: memberId, b: memberId, mode }].
+   ===================================================================== */
+const NIGHT_PAIR_MODES = { together: "Always together at night", prefer: "Together when both are free" };
+
+function partnerOf(name, pairs) {
+  const p = (pairs || []).find(p => p.a === name || p.b === name);
+  return p ? { name: p.a === name ? p.b : p.a, mode: p.mode } : null;
+}
+
+/* Pick who covers one block.
+   candidates: [{ name, pref: "green"|"yellow"|"red", hours }]   (name = member id)
+   need: headcount for the block. isNight: true for night blocks.
+   Returns { assigned: [names], short: n, warnings: [text] }                             */
+function pickForBlock(candidates, need, isNight, pairs = seasonState.nightPairs) {
+  const ok = candidates.filter(c => c.pref !== "red");
+  const rank = c => (c.pref === "green" ? 0 : 1) * 1e6 + c.hours;
+  if (!isNight || !pairs.length) {
+    const assigned = ok.sort((x, y) => rank(x) - rank(y)).slice(0, need).map(c => c.name);
+    return { assigned, short: need - assigned.length, warnings: [] };
+  }
+  const byName = Object.fromEntries(ok.map(c => [c.name, c]));
+  const seen = new Set();
+  const units = [];
+  for (const c of ok) {
+    if (seen.has(c.name)) continue;
+    const pt = partnerOf(c.name, pairs);
+    if (pt && byName[pt.name]) {           // both free: one unit of 2
+      const o = byName[pt.name];
+      seen.add(c.name); seen.add(o.name);
+      units.push({ names: [c.name, o.name], rank: (rank(c) + rank(o)) / 2, size: 2 });
+    } else if (pt && pt.mode === "together") {
+      seen.add(c.name);                    // partner unavailable: sit out
+    } else {
+      seen.add(c.name);
+      units.push({ names: [c.name], rank: rank(c), size: 1 });
+    }
+  }
+  units.sort((x, y) => x.rank - y.rank);
+  const assigned = [];
+  for (const u of units) {
+    if (assigned.length + u.size <= need) assigned.push(...u.names);
+    if (assigned.length === need) break;
+  }
+  // Still short: split a "prefer" pair first. If the tent would still be
+  // short, schedule a "together" member solo and flag it, because missing
+  // a check costs the whole tent.
+  const warnings = [];
+  const fill = allowTogether => {
+    for (const c of ok.slice().sort((x, y) => rank(x) - rank(y))) {
+      if (assigned.length >= need) return;
+      if (assigned.includes(c.name)) continue;
+      const pt = partnerOf(c.name, pairs);
+      if (pt && pt.mode === "together" && !allowTogether) continue;
+      assigned.push(c.name);
+      if (pt) warnings.push(`${c.name} scheduled without ${pt.name} to meet headcount`);
+    }
+  };
+  fill(false);
+  fill(true);
+  return { assigned, short: need - assigned.length, warnings };
+}
 
 const SLOT_HOURS   = [0,2,4,6,8,10,12,14,16,18,20,22];
 const DAYS_SHORT   = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
@@ -98,15 +337,18 @@ const DEFAULT_MEMBERS = MEMBER_COLORS.map((color,i) => ({
 
 const DEFAULT_SETTINGS = {
   teamName:         'K-Ville',
-  currentPhase:     'blue',
+  currentPhase:     'black',
+  phaseMode:        'auto',   // 'auto' follows SEASON_2027 dates; 'manual' uses currentPhase everywhere
   gameDate:         '',
   games:            [],
   gracePeriods:     [],
+  nightPairs:       [],
+  nightPairsEnabled:false,  // optional feature, off until the admin turns it on
   pchecks:          {},
   adminPin:         '',
   dynamicScheduling:false,
-  nightStartHour:   2,
-  nightEndHour:     6,
+  nightStartHour:   2,        // legacy, no longer used (night hours follow the 2027 rule)
+  nightEndHour:     6,        // legacy, no longer used
 };
 
 // ── Firebase init ───────────────────────────────────────────────
@@ -125,16 +367,62 @@ const ls = {
 };
 
 // ── Utilities ───────────────────────────────────────────────────
-function getNightHours(settings) {
-  const start = settings?.nightStartHour ?? 2;
-  const end   = settings?.nightEndHour   ?? 6;
-  return new Set(SLOT_HOURS.filter(h => h >= start && h < end));
+function blockStart(date,hour) { const d=new Date(date); d.setHours(hour,0,0,0); return d; }
+// A 2-hour block counts as night if any part of it is night.
+function isNightBlock(date,hour) {
+  const s=blockStart(date,hour);
+  for(let m=0;m<120;m+=30) if(isNightMinute(new Date(s.getTime()+m*60000))) return true;
+  return false;
 }
-function isNightSlot(hour, settings=null) {
-  return getNightHours(settings).has(hour);
+function requiredForBlock(date,hour) { return requiredForSlot(blockStart(date,hour),2); }
+// 'full' when the whole block is grace (locked), 'partial' when part of it is, else null.
+function blockGrace(date,hour) {
+  const s=blockStart(date,hour); let g=0;
+  for(let m=0;m<120;m+=30) if(isGrace(new Date(s.getTime()+m*60000))) g++;
+  return g===4?'full':g>0?'partial':null;
 }
-function getRequiredCount(hour, phase, settings=null) {
-  return isNightSlot(hour, settings) ? PHASES[phase].nightRequired : PHASES[phase].dayRequired;
+function graceLabelsForBlock(date,hour) {
+  const s=blockStart(date,hour),e=new Date(s.getTime()+2*3600000);
+  return [...graceWindows,...customGrace].filter(w=>w.from<e&&w.to>s).map(w=>w.label);
+}
+function phaseForBlock(date,hour) {
+  const s=blockStart(date,hour);
+  return phaseAt(s)||phaseAt(new Date(s.getTime()+119*60000));
+}
+function currentPhaseId(date=new Date()) { const p=phaseAt(date); return p?p.id:null; }
+// Pairs in effect right now (empty when night pairs are turned off).
+function nightPairsFor(settings,members) {
+  const ids=new Set((members||[]).map(m=>m.id));
+  return seasonState.nightPairs.filter(p=>p&&ids.has(p.a)&&ids.has(p.b));
+}
+// Pairs saved in settings, whether or not the feature is on (for the admin editor).
+function savedNightPairs(settings,members) {
+  const ids=new Set((members||[]).map(m=>m.id)),raw=settings&&settings.nightPairs;
+  const list=Array.isArray(raw)?raw:(raw&&typeof raw==='object'?Object.values(raw):[]);
+  return list.filter(p=>p&&ids.has(p.a)&&ids.has(p.b));
+}
+// Order a block's member ids so each night pair sits side by side.
+function orderWithPairs(ids,pairs) {
+  const out=[],used=new Set();
+  ids.forEach(id=>{
+    if(used.has(id)) return;
+    used.add(id); out.push(id);
+    const pt=partnerOf(id,pairs);
+    if(pt&&ids.includes(pt.name)&&!used.has(pt.name)){used.add(pt.name);out.push(pt.name);}
+  });
+  return out;
+}
+// Night-pair notes for one block: who is on without their partner.
+function pairWarningsForBlock(date,hour,assigned,availability,pairs,members) {
+  if(!pairs.length||!isNightBlock(date,hour)) return [];
+  const key=slotKey(date,hour),name=id=>(members.find(m=>m.id===id)||{}).name||id;
+  const out=[];
+  assigned.forEach(id=>{
+    const pt=partnerOf(id,pairs); if(!pt||assigned.includes(pt.name)) return;
+    const partnerFree=['green','yellow'].includes((availability[pt.name]||{})[key]);
+    if(pt.mode==='together'||partnerFree) out.push(`${name(id)} scheduled without ${name(pt.name)} to meet headcount`);
+  });
+  return out;
 }
 function getWeekStart(date) {
   const d = new Date(date); d.setDate(d.getDate()-d.getDay()); d.setHours(0,0,0,0); return d;
@@ -148,19 +436,15 @@ function parseSlotKey(key) {
   const p=key.split('-');
   return { year:+p[0],month:+p[1],day:+p[2],hour:+p[3], date:new Date(+p[0],+p[1]-1,+p[2],+p[3],0,0,0) };
 }
-function isGracePeriod(date,hour,gracePeriods=[]) {
-  if(!gracePeriods.length) return false;
-  const slotStart=new Date(date); slotStart.setHours(hour,0,0,0);
-  const slotEnd=new Date(slotStart.getTime()+2*3600000);
-  return gracePeriods.some(gp=>{ const s=new Date(gp.start),e=new Date(gp.end); return slotStart<e&&slotEnd>s; });
-}
 function formatHour(h) {
+  h=((h%24)+24)%24;
   if(h===0) return '12 AM'; if(h<12) return `${h} AM`;
   if(h===12) return '12 PM'; return `${h-12} PM`;
 }
 function formatDate(d) { if(!d) return ''; return new Date(d).toLocaleDateString('en-US',{month:'short',day:'numeric'}); }
 function formatDateLong(d) { if(!d) return ''; return new Date(d).toLocaleDateString('en-US',{weekday:'short',month:'short',day:'numeric'}); }
 function formatDateTime(d) { if(!d) return ''; return new Date(d).toLocaleString('en-US',{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'}); }
+function formatClock(d) { return new Date(d).toLocaleTimeString('en-US',{hour:'numeric',minute:'2-digit'}); }
 function getCurrentSlotKey() { const now=new Date(); return slotKey(now,Math.floor(now.getHours()/2)*2); }
 function getTotalHours(schedule,memberId) { return Object.values(schedule).filter(a=>Array.isArray(a)&&a.includes(memberId)).length*2; }
 function getAllHours(schedule,members) {
@@ -168,27 +452,34 @@ function getAllHours(schedule,members) {
   Object.values(schedule).forEach(a=>{ if(Array.isArray(a)) a.forEach(id=>{if(c[id]!==undefined)c[id]+=2;}); });
   return c;
 }
+// First and last weeks of the tenting season (for week navigation and full-season generation).
+const SEASON_FIRST_WEEK = getWeekStart(new Date(SEASON_2027.phases[0].start));
+const SEASON_LAST_WEEK  = getWeekStart(new Date(new Date(SEASON_2027.phases[SEASON_2027.phases.length-1].end).getTime()-1));
+// Weeks to jump from this week to the first season week, if the season hasn't started yet.
+function initialWeekOffset() {
+  const now=getWeekStart(new Date());
+  if(now>=SEASON_FIRST_WEEK) return 0;
+  return Math.round((SEASON_FIRST_WEEK-now)/(7*86400000));
+}
 
 // ── Schedule generation ─────────────────────────────────────────
 function generateSchedule(weekStart,members,availability,settings,existingSchedule={}) {
+  syncSeasonState(settings);
   const schedule={...existingSchedule};
   const runningHours={};
   members.forEach(m=>{runningHours[m.id]=getTotalHours(schedule,m.id);});
+  const pairs=nightPairsFor(settings,members);
   for(let d=0;d<7;d++) {
     const dayDate=addDays(weekStart,d);
     for(const hour of SLOT_HOURS) {
       const key=slotKey(dayDate,hour);
       if(schedule[key]&&schedule[key].length>0) continue;
-      if(isGracePeriod(dayDate,hour,settings.gracePeriods)){schedule[key]=[];continue;}
-      const required=getRequiredCount(hour,settings.currentPhase,settings);
-      const candidates=members.filter(m=>{const a=(availability[m.id]||{})[key];return a==='green'||a==='yellow';})
-        .sort((a,b)=>{
-          const aA=(availability[a.id]||{})[key],bA=(availability[b.id]||{})[key];
-          if(aA==='green'&&bA!=='green') return -1;
-          if(aA!=='green'&&bA==='green') return 1;
-          return (runningHours[a.id]||0)-(runningHours[b.id]||0);
-        });
-      const assigned=candidates.slice(0,required).map(m=>m.id);
+      const required=requiredForBlock(dayDate,hour);
+      if(required===0){schedule[key]=[];continue;} // grace, or outside the season
+      const candidates=members
+        .map(m=>({name:m.id,pref:(availability[m.id]||{})[key],hours:runningHours[m.id]||0}))
+        .filter(c=>c.pref==='green'||c.pref==='yellow');
+      const {assigned}=pickForBlock(candidates,required,isNightBlock(dayDate,hour),pairs);
       schedule[key]=assigned;
       assigned.forEach(id=>{runningHours[id]=(runningHours[id]||0)+2;});
     }
@@ -196,39 +487,44 @@ function generateSchedule(weekStart,members,availability,settings,existingSchedu
   return schedule;
 }
 
+// Generate every week of the season in order, so fairness carries across weeks.
+function generateSeasonSchedule(members,availability,settings,existingSchedule={}) {
+  let schedule={...existingSchedule};
+  for(let w=new Date(SEASON_FIRST_WEEK);w<=SEASON_LAST_WEEK;w=addDays(w,7)) {
+    schedule=generateSchedule(w,members,availability,settings,schedule);
+  }
+  return schedule;
+}
+
 function applyDynamicReschedule(schedule,members,availability,settings) {
+  syncSeasonState(settings);
   const now=new Date(); const weekStart=getWeekStart(now);
   const updated={...schedule};
   for(let d=0;d<14;d++) {
     const dayDate=addDays(weekStart,d);
     for(const hour of SLOT_HOURS) {
       const key=slotKey(dayDate,hour);
-      if(updated[key]&&updated[key].length>0&&isGracePeriod(dayDate,hour,settings.gracePeriods)) updated[key]=[];
+      if(updated[key]&&updated[key].length>0&&blockGrace(dayDate,hour)==='full') updated[key]=[];
     }
   }
   if(!settings.dynamicScheduling) return updated;
   const runningHours={};
   members.forEach(m=>{runningHours[m.id]=getTotalHours(updated,m.id);});
+  const pairs=nightPairsFor(settings,members);
   for(let d=0;d<14;d++) {
     const dayDate=addDays(weekStart,d);
     for(const hour of SLOT_HOURS) {
       const key=slotKey(dayDate,hour);
       const assigned=updated[key]||[];
-      const required=getRequiredCount(hour,settings.currentPhase,settings);
-      if(isGracePeriod(dayDate,hour,settings.gracePeriods)) continue;
+      const required=requiredForBlock(dayDate,hour);
+      if(required===0) continue;
       if(assigned.length>=required) continue;
       const alreadyIn=new Set(assigned);
-      const candidates=members.filter(m=>{
-        if(alreadyIn.has(m.id)) return false;
-        const a=(availability[m.id]||{})[key];
-        return a==='green'||a==='yellow';
-      }).sort((a,b)=>{
-        const aA=(availability[a.id]||{})[key],bA=(availability[b.id]||{})[key];
-        if(aA==='green'&&bA!=='green') return -1;
-        if(aA!=='green'&&bA==='green') return 1;
-        return (runningHours[a.id]||0)-(runningHours[b.id]||0);
-      });
-      const newAssign=candidates.slice(0,required-assigned.length).map(m=>m.id);
+      const candidates=members
+        .filter(m=>!alreadyIn.has(m.id))
+        .map(m=>({name:m.id,pref:(availability[m.id]||{})[key],hours:runningHours[m.id]||0}))
+        .filter(c=>c.pref==='green'||c.pref==='yellow');
+      const {assigned:newAssign}=pickForBlock(candidates,required-assigned.length,isNightBlock(dayDate,hour),pairs);
       updated[key]=[...assigned,...newAssign];
       newAssign.forEach(id=>{runningHours[id]=(runningHours[id]||0)+2;});
     }
@@ -281,13 +577,47 @@ function useGroupSync(groupCode, key, defaultVal) {
     });
   }, [groupCode, key, lsKey]);
 
-  return [val, setter];
+  // Writes a single child key instead of the whole object, so concurrent
+  // edits by different members don't clobber each other. Pass null to delete.
+  const setChild = useCallback((childKey, childVal) => {
+    setValRaw(prev => {
+      const next = { ...(prev || {}) };
+      if (childVal === null || childVal === undefined) delete next[childKey];
+      else next[childKey] = childVal;
+      ls.set(lsKey, next);
+      if (firebaseDb && groupCode) {
+        const ref = firebaseDb.ref(`groups/${groupCode}/${key}/${childKey}`);
+        const op = (childVal === null || childVal === undefined) ? ref.remove() : ref.set(childVal);
+        op.catch(console.warn);
+      }
+      return next;
+    });
+  }, [groupCode, key, lsKey]);
+
+  return [val, setter, setChild];
 }
 
 // ── Group code utilities ─────────────────────────────────────────
 function generateGroupCode() {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   return Array.from({length:6}, () => chars[Math.floor(Math.random()*chars.length)]).join('');
+}
+
+// Downscale an uploaded photo before storing (keeps Firebase payloads small).
+function downscalePhoto(dataUrl, maxDim = 320) {
+  return new Promise(resolve => {
+    const img = new Image();
+    img.onload = () => {
+      const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+      const w = Math.max(1, Math.round(img.width * scale));
+      const h = Math.max(1, Math.round(img.height * scale));
+      const c = document.createElement('canvas'); c.width = w; c.height = h;
+      c.getContext('2d').drawImage(img, 0, 0, w, h);
+      try { resolve(c.toDataURL('image/jpeg', 0.85)); } catch { resolve(dataUrl); }
+    };
+    img.onerror = () => resolve(dataUrl);
+    img.src = dataUrl;
+  });
 }
 
 async function checkGroupExists(code) {
@@ -427,7 +757,7 @@ function AvatarChip({member,size=28}) {
     <div className="rounded-full border-2 border-white flex items-center justify-center text-white font-bold overflow-hidden"
       style={{background:member.color,width:size,height:size,fontSize:size*0.4,flexShrink:0}}>
       {member.photoUrl
-        ? <img src={member.photoUrl} style={{width:'100%',height:'100%',objectFit:'cover',
+        ? <img src={member.photoUrl} alt={member.name} style={{width:'100%',height:'100%',objectFit:'cover',
             objectPosition:`${member.photoOffsetX??50}% ${member.photoOffsetY??50}%`}}/>
         : member.name[0]}
     </div>
@@ -443,6 +773,8 @@ function NavBar({view,setView,currentUser,members,settings,groupCode}) {
     {id:'availability',label:'Availability'},
     {id:'schedule',label:'Schedule'},
     {id:'trades',label:'Trades'},
+    {id:'calendar',label:'Calendar'},
+    {id:'rules',label:'Rules'},
     {id:'roster',label:'Roster'},
     {id:'profile',label:'My Profile'},
     {id:'admin',label:'Admin'},
@@ -479,7 +811,7 @@ function NavBar({view,setView,currentUser,members,settings,groupCode}) {
                 <span className="text-xs hidden sm:block font-medium">{member.name.split(' ')[0]}</span>
               </button>
             )}
-            <button className="sm:hidden p-1 text-base font-bold" onClick={()=>setOpen(!open)}>
+            <button className="sm:hidden p-1 text-base font-bold" aria-label={open?'Close menu':'Open menu'} onClick={()=>setOpen(!open)}>
               {open?'X':'='}
             </button>
           </div>
@@ -520,7 +852,15 @@ function GroupScreen({onGroup}) {
 
   async function handleCreate() {
     setLoading(true);setError('');
-    const newCode=generateGroupCode();
+    let newCode=generateGroupCode();
+    // Avoid overwriting an existing group on a rare code collision
+    if(firebaseDb){
+      for(let i=0;i<5;i++){
+        const exists=await checkGroupExists(newCode);
+        if(!exists) break;
+        newCode=generateGroupCode();
+      }
+    }
     await initGroup(newCode, DEFAULT_MEMBERS, DEFAULT_SETTINGS);
     onGroup(newCode);
   }
@@ -622,13 +962,18 @@ function LoginScreen({members,settings,onLogin,groupCode}) {
 
 // ── Dashboard ─────────────────────────────────────────────────────
 function Dashboard({members,settings,schedule,trades,currentUser,setView}) {
-  const phase=PHASES[settings.currentPhase];
+  const nowDate=new Date();
+  const phaseId=currentPhaseId(nowDate);
+  const phase=phaseId?PHASES[phaseId]:null;
+  const firstPhase=SEASON_2027.phases[0],lastPhase=SEASON_2027.phases[SEASON_2027.phases.length-1];
+  const beforeSeason=!phase&&nowDate<new Date(firstPhase.start);
+  const uncDate=settings.gameDate&&settings.gameDate>='2027'?settings.gameDate:SEASON_2027.uncGame;
   const currentKey=getCurrentSlotKey();
-  const {hour:currentHour}=parseSlotKey(currentKey);
+  const {hour:currentHour,date:currentDate}=parseSlotKey(currentKey);
   const currentAssigned=(schedule[currentKey]||[]).map(id=>members.find(m=>m.id===id)).filter(Boolean);
-  const required=getRequiredCount(currentHour,settings.currentPhase,settings);
-  const isGrace=isGracePeriod(new Date(),currentHour,settings.gracePeriods);
-  const isNight=isNightSlot(currentHour,settings);
+  const required=requiredForBlock(currentDate,currentHour);
+  const isGrace=blockGrace(currentDate,currentHour)==='full';
+  const isNight=isNightBlock(currentDate,currentHour);
 
   const upcoming=useMemo(()=>{
     const results=[]; const now=new Date();
@@ -661,7 +1006,9 @@ function Dashboard({members,settings,schedule,trades,currentUser,setView}) {
     <div className="max-w-5xl mx-auto px-4 py-5 space-y-4">
       <div className="rounded-xl p-5 relative overflow-hidden"
         style={{
-          background: settings.currentPhase==='white'
+          background: !phase
+            ? 'linear-gradient(135deg,#012169,#0736A4)'
+            : phaseId==='white'
             ? 'linear-gradient(135deg,#1e3a5f,#374151)'
             : `linear-gradient(135deg,${phase.bg},#0736A4)`,
           color: '#fff',
@@ -669,17 +1016,24 @@ function Dashboard({members,settings,schedule,trades,currentUser,setView}) {
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div>
             <div className="text-xs font-medium opacity-70 mb-1.5 tracking-widest">CURRENT PHASE</div>
-            <PhaseBadge phase={settings.currentPhase}/>
-            {settings.gameDate&&<div className="text-xs mt-2 opacity-80 font-medium">Game Day: {formatDateLong(settings.gameDate)}</div>}
-            <div className="mt-3 text-xs opacity-70">Day: {phase.dayRequired} required · Night: {phase.nightRequired} required</div>
+            {phase
+              ? <PhaseBadge phase={phaseId}/>
+              : <span className="inline-flex items-center rounded-full px-3 py-1 text-sm font-semibold bg-white bg-opacity-20" style={{fontFamily:"'Playfair Display',serif"}}>
+                  {beforeSeason?`Season starts ${formatDateLong(firstPhase.start)}`:`Tenting ended ${formatDateLong(lastPhase.end)}`}
+                </span>}
+            {settings.phaseMode==='manual'&&<span className="ml-2 text-xs opacity-80">(set by admin)</span>}
+            <div className="text-xs mt-2 opacity-80 font-medium">Game Day: {formatDateLong(uncDate)}</div>
+            {phase
+              ? <div className="mt-3 text-xs opacity-70">Day: {phase.dayRequired} required · Night: {phase.nightRequired} required</div>
+              : <div className="mt-3 text-xs opacity-70">Black {firstPhase.day} day / {firstPhase.night} night when the season starts</div>}
             {settings.dynamicScheduling&&<div className="mt-1.5 text-xs opacity-80 font-semibold">Live scheduling active</div>}
           </div>
           <div className="text-center">
             <div className="text-4xl font-black"
               style={{fontFamily:"'Playfair Display',serif",color:currentAssigned.length>=required?'#86efac':isGrace?'#86efac':'#fcd34d'}}>
-              {isGrace?'OK':`${currentAssigned.length}/${required}`}
+              {isGrace?'OK':!phase?'--':`${currentAssigned.length}/${required}`}
             </div>
-            <div className="text-xs opacity-70 mt-0.5">{isGrace?'Grace period':isNight?'Night shift':'Day shift'}</div>
+            <div className="text-xs opacity-70 mt-0.5">{isGrace?'Grace period':!phase?'No shifts yet':isNight?'Night shift':'Day shift'}</div>
           </div>
         </div>
       </div>
@@ -691,7 +1045,7 @@ function Dashboard({members,settings,schedule,trades,currentUser,setView}) {
             {formatHour(currentHour)} – {formatHour((currentHour+2)%24)}
           </span>
         </h2>
-        {isGrace?<div className="text-green-600 font-medium text-sm">Grace period — no checks being called</div>
+        {isGrace?<div className="text-green-600 font-medium text-sm">Grace period, no checks being called</div>
           :currentAssigned.length===0?<div className="text-gray-400 text-sm">No shifts assigned for this block.</div>
           :<div className="flex flex-wrap gap-4">
             {currentAssigned.map(m=>(
@@ -710,8 +1064,8 @@ function Dashboard({members,settings,schedule,trades,currentUser,setView}) {
           <div className="font-semibold text-blue-900">
             {formatDateLong(myNextShift.date)} · {formatHour(myNextShift.hour)} – {formatHour(myNextShift.hour+2)}
             <span className={`ml-2 text-xs px-2 py-0.5 rounded-full font-medium
-              ${isNightSlot(myNextShift.hour,settings)?'bg-indigo-100 text-indigo-700':'bg-amber-100 text-amber-700'}`}>
-              {isNightSlot(myNextShift.hour,settings)?'Night':'Day'}
+              ${isNightBlock(myNextShift.date,myNextShift.hour)?'bg-indigo-100 text-indigo-700':'bg-amber-100 text-amber-700'}`}>
+              {isNightBlock(myNextShift.date,myNextShift.hour)?'Night':'Day'}
             </span>
           </div>
         </div>
@@ -724,9 +1078,9 @@ function Dashboard({members,settings,schedule,trades,currentUser,setView}) {
         {upcoming.length===0?<p className="text-gray-400 text-sm">No shifts in the next 48 hours.</p>:(
           <div className="space-y-2">
             {upcoming.map(({key,time,assigned})=>{
-              const h=parseSlotKey(key).hour,night=isNightSlot(h,settings);
+              const h=parseSlotKey(key).hour,night=isNightBlock(time,h);
               const ms=assigned.map(id=>members.find(m=>m.id===id)).filter(Boolean);
-              const req=getRequiredCount(h,settings.currentPhase,settings);
+              const req=requiredForBlock(time,h);
               return (
                 <div key={key} className={`flex items-center justify-between p-2.5 rounded-lg border
                   ${night?'bg-indigo-50 border-indigo-100':'bg-amber-50 border-amber-100'}`}>
@@ -768,8 +1122,8 @@ function Dashboard({members,settings,schedule,trades,currentUser,setView}) {
 }
 
 // ── Availability Grid ─────────────────────────────────────────────
-function AvailabilityGrid({currentUser,members,availability,setAvailability,settings}) {
-  const [weekOffset,setWeekOffset]=useState(0);
+function AvailabilityGrid({currentUser,members,availability,setAvailChild,settings}) {
+  const [weekOffset,setWeekOffset]=useState(initialWeekOffset);
   const [viewMode,setViewMode]=useState('mine');
   const weekStart=useMemo(()=>{const d=getWeekStart(new Date());d.setDate(d.getDate()+weekOffset*7);return d;},[weekOffset]);
   const days=useMemo(()=>Array.from({length:7},(_,i)=>addDays(weekStart,i)),[weekStart]);
@@ -778,12 +1132,12 @@ function AvailabilityGrid({currentUser,members,availability,setAvailability,sett
     const key=slotKey(d,hour);
     const cur=(availability[currentUser]||{})[key]||'none';
     const next=AVAIL_CYCLE[(AVAIL_CYCLE.indexOf(cur)+1)%AVAIL_CYCLE.length];
-    setAvailability(prev=>({...prev,[currentUser]:{...(prev[currentUser]||{}),[key]:next}}));
+    setAvailChild(currentUser,{...(availability[currentUser]||{}),[key]:next});
   }
   function setWeekAll(state) {
     const updates={};
-    days.forEach(d=>SLOT_HOURS.forEach(h=>{if(!isGracePeriod(d,h,settings.gracePeriods))updates[slotKey(d,h)]=state;}));
-    setAvailability(prev=>({...prev,[currentUser]:{...(prev[currentUser]||{}),...updates}}));
+    days.forEach(d=>SLOT_HOURS.forEach(h=>{if(blockGrace(d,h)!=='full')updates[slotKey(d,h)]=state;}));
+    setAvailChild(currentUser,{...(availability[currentUser]||{}),...updates});
   }
 
   return (
@@ -827,7 +1181,8 @@ function AvailabilityGrid({currentUser,members,availability,setAvailability,sett
             <span key={k} className="flex items-center gap-1.5"><span className={`avail-swatch ${k}`}/>{AVAIL_LABEL[k]}</span>
           ))}
           <span className="flex items-center gap-1 text-indigo-500">Shaded = Night</span>
-          <span className="flex items-center gap-1 text-green-500">Grace = no shift needed</span>
+          <span className="flex items-center gap-1 text-green-500">Grace = locked, no shift needed</span>
+          <span className="flex items-center gap-1 text-green-600"><span className="inline-block w-3 h-1 rounded bg-green-300"/>Part of block is grace</span>
         </div>
 
         <div className="overflow-x-auto scrollbar-hide">
@@ -848,22 +1203,25 @@ function AvailabilityGrid({currentUser,members,availability,setAvailability,sett
             </thead>
             <tbody>
               {SLOT_HOURS.map(hour=>{
-                const night=isNightSlot(hour,settings);
+                const night=days.some(d=>isNightBlock(d,hour));
                 return (
-                  <tr key={hour} className={night?'bg-indigo-50/40':''}>
+                  <tr key={hour}>
                     <td className={`p-1.5 sticky left-0 font-semibold border-t border-gray-100 z-10 ${night?'text-indigo-500 bg-indigo-50/60':'text-gray-400 bg-white'}`}>
-                      {formatHour(hour)}
+                      <div>{formatHour(hour)}</div>
+                      <div className="font-normal opacity-60" style={{fontSize:'0.62rem'}}>&ndash;{formatHour(hour+2)}</div>
                     </td>
                     {days.map((d,di)=>{
                       const key=slotKey(d,hour);
-                      const grace=isGracePeriod(d,hour,settings.gracePeriods);
+                      const graceState=blockGrace(d,hour),grace=graceState==='full';
+                      const cellNight=isNightBlock(d,hour);
+                      const graceTitle=graceState?`Grace: ${graceLabelsForBlock(d,hour).join(', ')}`:undefined;
                       if(viewMode==='mine') {
                         const avail=(availability[currentUser]||{})[key]||'none';
                         return (
-                          <td key={di}
+                          <td key={di} title={graceTitle}
                             onClick={()=>!grace&&toggleSlot(d,hour)}
                             className={`border-l border-t border-gray-100 text-center select-none transition-colors ${grace?'':'cursor-pointer hover:opacity-80'}`}
-                            style={{background:grace?'#ecfdf5':AVAIL_BG[avail]}}>
+                            style={{background:grace?'#ecfdf5':avail==='none'&&cellNight?'#eef2ff':AVAIL_BG[avail],boxShadow:graceState==='partial'?'inset 0 -3px 0 #86efac':undefined}}>
                             <div className="h-9 flex items-center justify-center">
                               {grace
                                 ? <span className="text-green-600 text-xs font-semibold">Grace</span>
@@ -875,13 +1233,15 @@ function AvailabilityGrid({currentUser,members,availability,setAvailability,sett
                         );
                       } else {
                         const greenCount=members.filter(m=>(availability[m.id]||{})[key]==='green').length;
-                        const req=getRequiredCount(hour,settings.currentPhase,settings);
+                        const req=requiredForBlock(d,hour);
                         return (
-                          <td key={di} className="border-l border-t border-gray-100 text-center" style={{background:grace?'#ecfdf5':''}}>
+                          <td key={di} title={graceTitle} className="border-l border-t border-gray-100 text-center" style={{background:grace?'#ecfdf5':cellNight?'#eef2ff':''}}>
                             <div className="h-9 flex items-center justify-center">
                               {grace
                                 ? <span className="text-green-600 text-xs font-semibold">Grace</span>
-                                : <span className={`text-xs font-bold ${greenCount>=req?'text-green-600':greenCount>0?'text-yellow-600':'text-gray-300'}`}>{greenCount}/{req}</span>}
+                                : req===0
+                                  ? <span className="text-xs text-gray-300">-</span>
+                                  : <span className={`text-xs font-bold ${greenCount>=req?'text-green-600':greenCount>0?'text-yellow-600':'text-gray-300'}`}>{greenCount}/{req}</span>}
                             </div>
                           </td>
                         );
@@ -899,8 +1259,18 @@ function AvailabilityGrid({currentUser,members,availability,setAvailability,sett
 }
 
 // ── Schedule View ─────────────────────────────────────────────────
-function ScheduleView({members,availability,schedule,setSchedule,settings,currentUser}) {
-  const [weekOffset,setWeekOffset]=useState(0);
+// Small chain-link icon shown between night-pair partners.
+function PairLinkIcon({size=10,color='#4f46e5'}) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" aria-label="Night pair" style={{flexShrink:0}}>
+      <path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.5 1.5"/>
+      <path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.5-1.5"/>
+    </svg>
+  );
+}
+
+function ScheduleView({members,availability,schedule,setSchedule,setScheduleChild,settings,currentUser}) {
+  const [weekOffset,setWeekOffset]=useState(initialWeekOffset);
   const [editSlot,setEditSlot]=useState(null);
   const [generated,setGenerated]=useState(false);
   const weekStart=useMemo(()=>{const d=getWeekStart(new Date());d.setDate(d.getDate()+weekOffset*7);return d;},[weekOffset]);
@@ -909,10 +1279,14 @@ function ScheduleView({members,availability,schedule,setSchedule,settings,curren
   const maxHours=Math.max(...Object.values(allHours),1);
   const avgHours=members.length?Math.round(Object.values(allHours).reduce((a,b)=>a+b,0)/members.length):0;
 
+  const pairs=nightPairsFor(settings,members);
   function handleGenerate(){setSchedule(generateSchedule(weekStart,members,availability,settings,schedule));setGenerated(true);}
+  function handleGenerateSeason(){setSchedule(generateSeasonSchedule(members,availability,settings,schedule));setGenerated(true);}
   function handleClearWeek(){setSchedule(prev=>{const n={...prev};days.forEach(d=>SLOT_HOURS.forEach(h=>{delete n[slotKey(d,h)];}));return n;});}
   function toggleMember(slotK,memberId){
-    setSchedule(prev=>{const cur=prev[slotK]||[];const next=cur.includes(memberId)?cur.filter(id=>id!==memberId):[...cur,memberId];return{...prev,[slotK]:next};});
+    const cur=schedule[slotK]||[];
+    const next=cur.includes(memberId)?cur.filter(id=>id!==memberId):[...cur,memberId];
+    setScheduleChild(slotK,next);
   }
 
   return (
@@ -925,11 +1299,12 @@ function ScheduleView({members,availability,schedule,setSchedule,settings,curren
         </div>
         <div className="flex gap-2">
           <button onClick={handleClearWeek} className="text-sm px-3 py-1.5 rounded-xl border text-gray-600 hover:bg-gray-50 font-medium">Clear Week</button>
-          <button onClick={handleGenerate} className="text-sm px-4 py-1.5 rounded-xl font-semibold text-white hover:opacity-90" style={{background:'var(--duke-blue)'}}>Auto-Generate</button>
+          <button onClick={handleGenerate} className="text-sm px-4 py-1.5 rounded-xl font-semibold text-white hover:opacity-90" style={{background:'var(--duke-blue)'}}>Auto-Generate Week</button>
+          <button onClick={handleGenerateSeason} className="text-sm px-4 py-1.5 rounded-xl font-semibold border-2 hover:bg-blue-50" style={{borderColor:'var(--duke-blue)',color:'var(--duke-blue)'}}>Whole Season</button>
         </div>
       </div>
 
-      {generated&&<div className="bg-green-50 border border-green-200 rounded-xl p-3 text-sm text-green-700 font-medium">Schedule generated. Click any cell to adjust manually.</div>}
+      {generated&&<div className="bg-green-50 border border-green-200 rounded-xl p-3 text-sm text-green-700 font-medium">Schedule generated. Blocks that already had people were kept. Click any cell to adjust manually.</div>}
 
       <div className="bg-white rounded-xl shadow-sm border border-gray-100 p-4">
         <div className="flex items-center justify-between mb-3">
@@ -969,25 +1344,44 @@ function ScheduleView({members,availability,schedule,setSchedule,settings,curren
             </thead>
             <tbody>
               {SLOT_HOURS.map(hour=>{
-                const night=isNightSlot(hour,settings),req=getRequiredCount(hour,settings.currentPhase,settings);
+                const night=days.some(d=>isNightBlock(d,hour));
                 return (
-                  <tr key={hour} className={night?'bg-indigo-50/30':''}>
-                    <td className={`p-1.5 sticky left-0 font-semibold border-t border-gray-100 z-10 ${night?'text-indigo-500 bg-indigo-50/60':'text-gray-400 bg-white'}`}>{formatHour(hour)}</td>
+                  <tr key={hour}>
+                    <td className={`p-1.5 sticky left-0 font-semibold border-t border-gray-100 z-10 ${night?'text-indigo-500 bg-indigo-50/60':'text-gray-400 bg-white'}`}>
+                      <div>{formatHour(hour)}</div>
+                      <div className="font-normal opacity-60" style={{fontSize:'0.62rem'}}>&ndash;{formatHour(hour+2)}</div>
+                    </td>
                     {days.map((d,di)=>{
-                      const key=slotKey(d,hour),grace=isGracePeriod(d,hour,settings.gracePeriods);
+                      const key=slotKey(d,hour),graceState=blockGrace(d,hour),grace=graceState==='full';
+                      const req=requiredForBlock(d,hour),cellNight=isNightBlock(d,hour);
                       const assigned=schedule[key]||[],met=assigned.length>=req,isEditing=editSlot===key;
-                      const ms=assigned.map(id=>members.find(m=>m.id===id)).filter(Boolean);
+                      const offSeason=!grace&&req===0;
+                      const ordered=cellNight?orderWithPairs(assigned,pairs):assigned;
+                      const ms=ordered.map(id=>members.find(m=>m.id===id)).filter(Boolean);
+                      const warns=pairWarningsForBlock(d,hour,assigned,availability,pairs,members);
+                      const shown=ms.slice(0,4);
+                      const title=[graceState?`Grace: ${graceLabelsForBlock(d,hour).join(', ')}`:'',...warns].filter(Boolean).join('\n')||undefined;
                       return (
-                        <td key={di}
+                        <td key={di} title={title}
                           onClick={()=>!grace&&setEditSlot(isEditing?null:key)}
                           className={`border-l border-t border-gray-100 text-center transition-colors
-                            ${grace?'bg-green-50':isEditing?'bg-blue-50 ring-2 ring-inset ring-blue-400':met?'hover:bg-gray-50 cursor-pointer':'bg-red-50/60 hover:bg-red-50 cursor-pointer'}`}>
+                            ${grace?'bg-green-50':isEditing?'bg-blue-50 ring-2 ring-inset ring-blue-400':offSeason?'hover:bg-gray-50 cursor-pointer':met?(cellNight?'bg-indigo-50/50 hover:bg-indigo-50 cursor-pointer':'hover:bg-gray-50 cursor-pointer'):'bg-red-50/60 hover:bg-red-50 cursor-pointer'}`}
+                          style={graceState==='partial'?{boxShadow:'inset 0 -3px 0 #86efac'}:undefined}>
                           <div className="h-10 flex flex-col items-center justify-center gap-0.5">
-                            {grace?<span className="text-green-600 font-bold text-xs">Grace</span>:(
+                            {grace?<span className="text-green-600 font-bold text-xs">Grace</span>:offSeason&&assigned.length===0?<span className="text-gray-300 text-xs">-</span>:(
                               <>
-                                <span className={`font-bold text-xs ${met?'text-green-600':'text-red-500'}`}>{assigned.length}/{req}</span>
-                                <div className="flex -space-x-1">
-                                  {ms.slice(0,4).map(m=><div key={m.id} className="w-4 h-4 rounded-full border border-white" style={{background:m.color}} title={m.name}/>)}
+                                <span className={`font-bold text-xs ${met?'text-green-600':'text-red-500'}`}>{assigned.length}/{req}{warns.length>0&&<span className="ml-0.5 text-amber-500" aria-label="Night pair note">!</span>}</span>
+                                <div className="flex items-center -space-x-1">
+                                  {shown.map((m,i)=>{
+                                    const prev=shown[i-1];
+                                    const linked=cellNight&&prev&&partnerOf(prev.id,pairs)?.name===m.id;
+                                    return (
+                                      <React.Fragment key={m.id}>
+                                        {linked&&<span className="relative z-10 bg-white rounded-full" style={{margin:'0 1px'}}><PairLinkIcon size={9}/></span>}
+                                        <div className="w-4 h-4 rounded-full border border-white" style={{background:m.color}} title={m.name}/>
+                                      </React.Fragment>
+                                    );
+                                  })}
                                   {assigned.length>4&&<div className="w-4 h-4 rounded-full border border-white bg-gray-400 text-white flex items-center justify-center text-xs">+{assigned.length-4}</div>}
                                 </div>
                               </>
@@ -1005,8 +1399,10 @@ function ScheduleView({members,availability,schedule,setSchedule,settings,curren
       </div>
 
       {editSlot&&(()=>{
-        const {month,day,hour}=parseSlotKey(editSlot),night=isNightSlot(hour,settings);
-        const req=getRequiredCount(hour,settings.currentPhase,settings),assigned=schedule[editSlot]||[];
+        const {month,day,hour,date:slotDate}=parseSlotKey(editSlot),night=isNightBlock(slotDate,hour);
+        const req=requiredForBlock(slotDate,hour),assigned=schedule[editSlot]||[];
+        const warns=pairWarningsForBlock(slotDate,hour,assigned,availability,pairs,members);
+        const graceNames=blockGrace(slotDate,hour)?graceLabelsForBlock(slotDate,hour):[];
         return (
           <div className="bg-white rounded-xl shadow-sm border border-gray-100 p-4">
             <div className="flex items-center justify-between mb-3">
@@ -1018,9 +1414,12 @@ function ScheduleView({members,availability,schedule,setSchedule,settings,curren
               </h3>
               <button onClick={()=>setEditSlot(null)} className="text-gray-400 hover:text-gray-600 font-bold">X</button>
             </div>
+            {graceNames.length>0&&<p className="text-xs text-green-700 mb-2">Part of this block is grace ({graceNames.join(', ')}). The headcount shown is for the rest of the block.</p>}
+            {warns.length>0&&<div className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg p-2 mb-2">{warns.map(w=><div key={w}>{w}</div>)}</div>}
             <div className="flex flex-wrap gap-2">
               {members.map(m=>{
                 const isIn=assigned.includes(m.id),avail=(availability[m.id]||{})[editSlot]||'none';
+                const pt=partnerOf(m.id,pairs);
                 return (
                   <button key={m.id} onClick={()=>toggleMember(editSlot,m.id)}
                     className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold transition-all border-2
@@ -1028,6 +1427,7 @@ function ScheduleView({members,availability,schedule,setSchedule,settings,curren
                     <AvatarChip member={m} size={18}/>
                     {m.name}
                     {avail!=='none'&&<span className={`avail-dot ${avail}`}/>}
+                    {night&&pt&&<span title={`Night pair with ${(members.find(x=>x.id===pt.name)||{}).name||''}`}><PairLinkIcon size={11}/></span>}
                     {isIn&&<span className="text-green-600 font-bold text-xs">on</span>}
                   </button>
                 );
@@ -1041,7 +1441,17 @@ function ScheduleView({members,availability,schedule,setSchedule,settings,curren
 }
 
 // ── Trade Board ───────────────────────────────────────────────────
-function TradeBoard({members,schedule,setSchedule,trades,setTrades,currentUser}) {
+function TradeBoard({members,schedule,setScheduleChild,trades,setTradeChild,currentUser,settings}) {
+  const pairs=nightPairsFor(settings,members);
+  const nameOf=id=>(members.find(m=>m.id===id)||{}).name||'';
+  // For an "always together" night pair: the partner's name if they're on this night shift too.
+  function togetherPartnerOnShift(posterId,key){
+    const pt=partnerOf(posterId,pairs);
+    if(!pt||pt.mode!=='together') return null;
+    const {date,hour}=parseSlotKey(key);
+    if(!isNightBlock(date,hour)) return null;
+    return (schedule[key]||[]).includes(pt.name)?nameOf(pt.name):null;
+  }
   const [showForm,setShowForm]=useState(false);
   const [form,setForm]=useState({slotKey:'',note:''});
   const [tab,setTab]=useState('open');
@@ -1049,15 +1459,19 @@ function TradeBoard({members,schedule,setSchedule,trades,setTrades,currentUser})
   function postTrade(){
     if(!form.slotKey) return;
     const id=`t_${Date.now()}`;
-    setTrades(p=>({...p,[id]:{id,posterId:currentUser,slotKey:form.slotKey,note:form.note,status:'open',ts:Date.now()}}));
+    setTradeChild(id,{id,posterId:currentUser,slotKey:form.slotKey,note:form.note,status:'open',ts:Date.now()});
     setForm({slotKey:'',note:''});setShowForm(false);
   }
   function acceptTrade(tradeId){
-    const trade=trades[tradeId];if(!trade||trade.posterId===currentUser) return;
-    setSchedule(prev=>{const cur=prev[trade.slotKey]||[];const next=cur.filter(id=>id!==trade.posterId);if(!next.includes(currentUser))next.push(currentUser);return{...prev,[trade.slotKey]:next};});
-    setTrades(p=>({...p,[tradeId]:{...p[tradeId],status:'accepted',acceptorId:currentUser,acceptedTs:Date.now()}}));
+    const trade=trades[tradeId];
+    if(!trade||trade.posterId===currentUser||trade.status!=='open') return;
+    const cur=schedule[trade.slotKey]||[];
+    const next=cur.filter(id=>id!==trade.posterId);
+    if(!next.includes(currentUser))next.push(currentUser);
+    setScheduleChild(trade.slotKey,next);
+    setTradeChild(tradeId,{...trade,status:'accepted',acceptorId:currentUser,acceptedTs:Date.now()});
   }
-  function cancelTrade(id){setTrades(p=>{const n={...p};delete n[id];return n;});}
+  function cancelTrade(id){setTradeChild(id,null);}
 
   const mySlots=useMemo(()=>Object.entries(schedule).filter(([,a])=>Array.isArray(a)&&a.includes(currentUser)).map(([k])=>k).sort(),[schedule,currentUser]);
   const allTrades=Object.values(trades).sort((a,b)=>b.ts-a.ts);
@@ -1081,8 +1495,13 @@ function TradeBoard({members,schedule,setSchedule,trades,setTrades,currentUser})
             <h3 className="font-semibold text-blue-900 text-sm" style={{fontFamily:"'Playfair Display',serif"}}>Post a shift for trade</h3>
             <select value={form.slotKey} onChange={e=>setForm(p=>({...p,slotKey:e.target.value}))} className="w-full border rounded-lg p-2 text-sm bg-white">
               <option value="">Select a shift you need covered…</option>
-              {mySlots.map(k=>{const {month,day,hour}=parseSlotKey(k);return(<option key={k} value={k}>{month}/{day} at {formatHour(hour)}</option>);})}
+              {mySlots.map(k=>{const {month,day,hour,date}=parseSlotKey(k);return(<option key={k} value={k}>{month}/{day} at {formatHour(hour)}{isNightBlock(date,hour)?' (night)':''}</option>);})}
             </select>
+            {form.slotKey&&togetherPartnerOnShift(currentUser,form.slotKey)&&(
+              <p className="text-xs text-indigo-700 bg-indigo-50 border border-indigo-100 rounded-lg p-2 flex items-center gap-1.5">
+                <PairLinkIcon size={11}/> Your night pair, {togetherPartnerOnShift(currentUser,form.slotKey)}, is on this shift too. They stay on unless they post it as well.
+              </p>
+            )}
             <input value={form.note} onChange={e=>setForm(p=>({...p,note:e.target.value}))} placeholder="Optional note (e.g., exam week)" className="w-full border rounded-lg p-2 text-sm"/>
             <div className="flex gap-2">
               <button onClick={postTrade} className="px-4 py-1.5 rounded-lg text-sm font-semibold text-white hover:opacity-90" style={{background:'var(--duke-blue)'}}>Post</button>
@@ -1117,6 +1536,11 @@ function TradeBoard({members,schedule,setSchedule,trades,setTrades,currentUser})
                       </div>
                       <div className="text-xs text-gray-600 mt-0.5">{month}/{day} · {formatHour(hour)}</div>
                       {trade.note&&<div className="text-xs text-gray-400 mt-0.5 italic">"{trade.note}"</div>}
+                      {tab==='open'&&togetherPartnerOnShift(trade.posterId,trade.slotKey)&&(
+                        <div className="text-xs text-indigo-700 mt-1 flex items-center gap-1">
+                          <PairLinkIcon size={10}/> {poster?.name}'s night pair, {togetherPartnerOnShift(trade.posterId,trade.slotKey)}, is on this shift too.
+                        </div>
+                      )}
                     </div>
                   </div>
                   {tab==='open'&&(
@@ -1147,7 +1571,7 @@ function MemberRoster({members,setMembers,schedule}) {
   function handlePhoto(id,e){
     const file=e.target.files[0];if(!file)return;
     const reader=new FileReader();
-    reader.onload=ev=>setCropData({id,photoUrl:ev.target.result});
+    reader.onload=async ev=>setCropData({id,photoUrl:await downscalePhoto(ev.target.result)});
     reader.readAsDataURL(file);
   }
 
@@ -1259,7 +1683,7 @@ function MyProfile({currentUser,members,schedule,settings,availability,trades,se
   if(!member) return null;
 
   function update(patch){setMembers(prev=>prev.map(m=>m.id===currentUser?{...m,...patch}:m));}
-  function handlePhoto(e){const f=e.target.files[0];if(!f)return;const r=new FileReader();r.onload=ev=>setCropData({photoUrl:ev.target.result});r.readAsDataURL(f);}
+  function handlePhoto(e){const f=e.target.files[0];if(!f)return;const r=new FileReader();r.onload=async ev=>setCropData({photoUrl:await downscalePhoto(ev.target.result)});r.readAsDataURL(f);}
   function confirmCrop({photoOffsetX,photoOffsetY,photoZoom}){update({photoUrl:cropData.photoUrl,photoOffsetX,photoOffsetY,photoZoom});setCropData(null);}
 
   const allHoursMap=getAllHours(schedule,members);
@@ -1282,10 +1706,6 @@ function MyProfile({currentUser,members,schedule,settings,availability,trades,se
   const myOpenTrades=Object.values(trades).filter(t=>t.status==='open'&&t.posterId===currentUser);
 
   const weekStart=getWeekStart(new Date());
-  const myAvailThisWeek=SLOT_HOURS.map(h=>{
-    const greenDays=Array.from({length:7},(_,d)=>{const key=slotKey(addDays(weekStart,d),h);return (availability[currentUser]||{})[key]==='green';}).filter(Boolean).length;
-    return greenDays;
-  });
 
   return (
     <div className="max-w-2xl mx-auto px-3 py-4 space-y-4">
@@ -1364,7 +1784,7 @@ function MyProfile({currentUser,members,schedule,settings,availability,trades,se
         {myUpcoming.length===0?<p className="text-gray-400 text-sm">No upcoming shifts scheduled.</p>:(
           <div className="space-y-2">
             {myUpcoming.map(s=>{
-              const night=isNightSlot(s.hour,settings);
+              const night=isNightBlock(s.date,s.hour);
               return (
                 <div key={s.key} className={`flex items-center justify-between p-2.5 rounded-lg border ${night?'bg-indigo-50 border-indigo-100':'bg-amber-50 border-amber-100'}`}>
                   <div>
@@ -1392,7 +1812,7 @@ function MyProfile({currentUser,members,schedule,settings,availability,trades,se
         </h3>
         <div className="space-y-1">
           {SLOT_HOURS.map(h=>{
-            const night=isNightSlot(h,settings);
+            const night=Array.from({length:7},(_,d)=>addDays(weekStart,d)).some(dd=>isNightBlock(dd,h));
             const slots=Array.from({length:7},(_,d)=>{const key=slotKey(addDays(weekStart,d),h);return (availability[currentUser]||{})[key]||'none';});
             const greenCount=slots.filter(s=>s==='green').length;
             const yellowCount=slots.filter(s=>s==='yellow').length;
@@ -1414,42 +1834,208 @@ function MyProfile({currentUser,members,schedule,settings,availability,trades,se
   );
 }
 
+// ── Confirm tag (values from the 2025-26 policy) ──────────────────
+function ConfirmTag() {
+  return (
+    <span title="From the 2025-26 policy. Confirm when the 2027 policy is posted."
+      className="inline-block align-middle ml-1 font-semibold uppercase rounded bg-amber-100 text-amber-800 border border-amber-200"
+      style={{fontSize:'0.58rem',padding:'1px 5px',letterSpacing:'0.04em',fontFamily:'Inter,sans-serif'}}>
+      Confirm
+    </span>
+  );
+}
+
+// ── Season Calendar ───────────────────────────────────────────────
+function CalendarView({settings}) {
+  const games=seasonGamesFrom(settings).filter(g=>g&&g.start).slice().sort((a,b)=>String(a.start).localeCompare(String(b.start)));
+  const windows=[...graceWindows,...customGrace];
+  const nowPhase=currentPhaseId();
+  const dayKey=d=>`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+  const calStart=getWeekStart(new Date(2027,0,1)),calEnd=new Date(2027,1,13);
+  const weeks=[];
+  for(let w=new Date(calStart);w<=calEnd;w=addDays(w,7)) weeks.push(Array.from({length:7},(_,i)=>addDays(w,i)));
+  const todayKey=dayKey(new Date());
+  // Phase shown for a day = the phase that starts that day, else the one in effect at noon.
+  const phaseOfDay=d=>SEASON_2027.phases.find(p=>new Date(p.start).toDateString()===d.toDateString())
+    ||SEASON_2027.phases.find(p=>{const t=new Date(d);t.setHours(12,0,0,0);return t>=new Date(p.start)&&t<new Date(p.end);});
+
+  return (
+    <div className="max-w-5xl mx-auto px-2 py-4 space-y-4">
+      <div className="bg-white rounded-xl shadow-sm border border-gray-100 p-4">
+        <h2 className="font-semibold text-blue-900 text-xl" style={{fontFamily:"'Playfair Display',serif"}}>2027 Season Calendar</h2>
+        <p className="text-xs text-gray-500 mt-1">Jan 1 to the UNC game on Feb 13. Grace windows are locked on the schedule grid.</p>
+        <div className="flex flex-wrap gap-3 mt-3 text-xs text-gray-600">
+          {SEASON_2027.phases.map(p=>(
+            <span key={p.id} className="flex items-center gap-1.5">
+              <span className="inline-block w-3.5 h-3.5 rounded" style={{background:p.color,opacity:nowPhase===p.id?1:0.35}}/>
+              {p.name}{nowPhase===p.id&&<strong className="text-blue-900"> (now)</strong>}
+            </span>
+          ))}
+          <span className="flex items-center gap-1.5"><span className="px-1 rounded text-white font-bold" style={{background:'#012169',fontSize:'0.6rem'}}>vs</span>Home game</span>
+          <span className="flex items-center gap-1.5"><span className="px-1 rounded border font-bold text-gray-600" style={{borderColor:'#9ca3af',fontSize:'0.6rem'}}>@</span>Away game</span>
+          <span className="flex items-center gap-1.5"><span className="inline-block w-3.5 h-1.5 rounded bg-green-400"/>Grace window</span>
+        </div>
+      </div>
+
+      <div className="bg-white rounded-xl shadow-sm border border-gray-100 overflow-hidden">
+        <div className="overflow-x-auto scrollbar-hide">
+          <table className="w-full border-collapse text-xs table-fixed" style={{minWidth:640}}>
+            <thead>
+              <tr>{DAYS_SHORT.map(d=><th key={d} className="p-1.5 bg-gray-50 text-blue-900 font-bold border-b border-gray-100">{d}</th>)}</tr>
+            </thead>
+            <tbody>
+              {weeks.map((week,wi)=>(
+                <tr key={wi}>
+                  {week.map(d=>{
+                    const k=dayKey(d),p=phaseOfDay(d),isNow=p&&p.id===nowPhase;
+                    const inRange=d>=new Date(2027,0,1)&&d<=calEnd;
+                    const dayGames=games.filter(g=>String(g.start).slice(0,10)===k);
+                    const milestones=SEASON_MILESTONES_2027.filter(e=>e.date===k);
+                    const dStart=new Date(d);dStart.setHours(0,0,0,0);const dEnd=addDays(dStart,1);
+                    const graces=windows.filter(w=>w.from<dEnd&&w.to>dStart);
+                    const light=p&&p.id==='white';
+                    return (
+                      <td key={k} className={`align-top border border-gray-100 p-1 ${inRange?'':'opacity-40'}`}
+                        style={{height:96,background:p?`${p.color}${isNow?'33':'14'}`:undefined,outline:k===todayKey?'2px solid #0736A4':undefined,outlineOffset:-2}}>
+                        <div className="flex items-center justify-between">
+                          <span className={`font-bold ${p&&isNow&&!light?'text-gray-900':'text-gray-600'}`}>{d.getMonth()===0?'':`${d.getMonth()+1}/`}{d.getDate()}</span>
+                          {p&&new Date(p.start).toDateString()===d.toDateString()&&(
+                            <span className="rounded px-1 font-semibold text-white" style={{background:p.color,fontSize:'0.58rem'}}>{p.name.split(' ')[0]}</span>
+                          )}
+                        </div>
+                        <div className="space-y-0.5 mt-0.5">
+                          {milestones.map(e=><div key={e.label} className="font-semibold text-blue-900 leading-tight" style={{fontSize:'0.62rem'}}>{e.label}</div>)}
+                          {dayGames.map(g=>(
+                            <div key={g.id||g.start+g.opp} className="leading-tight flex items-start gap-1" style={{fontSize:'0.62rem'}}>
+                              {g.home
+                                ?<span className="px-1 rounded text-white font-bold shrink-0" style={{background:'#012169'}}>vs</span>
+                                :<span className="px-1 rounded border font-bold text-gray-600 shrink-0" style={{borderColor:'#9ca3af'}}>@</span>}
+                              <span className={g.home?'font-semibold text-blue-900':'text-gray-600'}>{g.team==='WBB'?'W ':'M '}{g.opp} {formatClock(g.start)}</span>
+                            </div>
+                          ))}
+                          {graces.map((w,i)=>(
+                            <div key={i} className="leading-tight text-green-700 flex items-center gap-1" style={{fontSize:'0.58rem'}} title={w.label}>
+                              <span className="inline-block w-2 h-1 rounded bg-green-400 shrink-0"/>
+                              Grace {formatClock(w.from<dStart?dStart:w.from)}-{w.to>dEnd?'12 AM':formatClock(w.to)}
+                            </div>
+                          ))}
+                        </div>
+                      </td>
+                    );
+                  })}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── Rules ─────────────────────────────────────────────────────────
+function RulesView({settings}) {
+  return (
+    <div className="max-w-3xl mx-auto px-3 py-4 space-y-4">
+      <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-xs text-amber-800 leading-relaxed">
+        2027 dates from the DSG-approved policy (Chronicle, Nov 12, 2026). Headcounts, night hours, phase start times and P-check date are from the 2025-26 policy until the 2027 policy is posted.
+      </div>
+      <div className="bg-white rounded-xl shadow-sm border border-gray-100 p-5">
+        <h2 className="font-semibold text-blue-900 text-xl mb-3" style={{fontFamily:"'Playfair Display',serif"}}>2027 K-Ville Rules</h2>
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 mb-4">
+          {SEASON_2027.phases.map(p=>(
+            <div key={p.id} className="rounded-xl p-3 border" style={{borderColor:p.color,background:`${p.color}14`}}>
+              <div className="font-semibold text-sm text-blue-900" style={{fontFamily:"'Playfair Display',serif"}}>{p.name}</div>
+              <div className="text-xs text-gray-600 mt-1">{formatDateLong(p.start)} {formatClock(p.start)} to {formatDateLong(p.end)} {formatClock(p.end)} <ConfirmTag/></div>
+              <div className="text-xs text-gray-600 mt-0.5">{p.day} by day, {p.night} at night <ConfirmTag/></div>
+            </div>
+          ))}
+        </div>
+        <ul className="space-y-2">
+          {RULES_2027.map((r,i)=>(
+            <li key={i} className="text-sm text-gray-700 flex gap-2 leading-relaxed">
+              <span className="text-blue-900 font-bold">·</span>
+              <span>{r}{RULES_CONFIRM.has(i)&&<ConfirmTag/>}</span>
+            </li>
+          ))}
+        </ul>
+        <div className="mt-4 text-xs text-gray-500 space-y-1 border-t pt-3">
+          <div>Duke vs UNC: {formatDateLong(SEASON_2027.uncGame)}, {formatClock(SEASON_2027.uncGame)}, Cameron Indoor Stadium</div>
+          <div>P-Check date: TBA <ConfirmTag/></div>
+          <div>Tent registration opens {formatDateLong(SEASON_2027.registrationOpens)} at {formatClock(SEASON_2027.registrationOpens)}</div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // ── Admin Panel ───────────────────────────────────────────────────
-function AdminPanel({settings,setSettings,members,setMembers,schedule,setSchedule,trades,setTrades,availability}) {
-  const [newGame,setNewGame]=useState({date:'',time:'',opponent:'',isHome:'true'});
+function AdminPanel({settings,setSettings,members,setMembers,schedule,setSchedule,trades,setTrades,availability,setAvailability}) {
+  const [newGame,setNewGame]=useState({date:'',time:'',opponent:'',isHome:'true',team:'MBB'});
+  const [newPair,setNewPair]=useState({a:'',b:'',mode:'prefer'});
   const [newGrace,setNewGrace]=useState({start:'',end:'',reason:''});
   const [section,setSection]=useState('phase');
   const [bulkText,setBulkText]=useState('');
   const [bulkTeam,setBulkTeam]=useState('men');
   const [espnStatus,setEspnStatus]=useState('');
+  const [pinInput,setPinInput]=useState('');
+  const [pinError,setPinError]=useState(false);
+  const [pinOk,setPinOk]=useState(()=>{try{return sessionStorage.getItem('kv_admin_ok')==='1';}catch{return false;}});
+  function tryPin(){
+    if(pinInput===String(settings.adminPin)){
+      try{sessionStorage.setItem('kv_admin_ok','1');}catch{}
+      setPinOk(true);setPinError(false);
+    } else setPinError(true);
+    setPinInput('');
+  }
 
   function updateSetting(patch){setSettings(prev=>({...prev,...patch}));}
 
-  function addGameWithGrace(gameObj){
-    const {id,date,time,opponent,isHome}=gameObj;
-    const gameTime=new Date(`${date}T${time}`);
-    const buf=isHome?2:1;
-    const graceId=`grace_game_${id}`;
+  // 2027 game list (starts as GAMES_2027; edits save to settings.seasonGames).
+  // Grace windows are built from this list automatically: 2h before/after home
+  // games and 1h before/after away games, with a 2h game length.
+  const seasonGames=seasonGamesFrom(settings).slice().sort((a,b)=>String(a.start).localeCompare(String(b.start)));
+  function setSeasonGames(fn){
     setSettings(prev=>{
-      const updated={...prev,
-        games:[...(prev.games||[]),gameObj],
-        gracePeriods:[...(prev.gracePeriods||[]),{
-          id:graceId,
-          start:new Date(gameTime.getTime()-buf*3600000).toISOString(),
-          end:new Date(gameTime.getTime()+buf*3600000).toISOString(),
-          reason:`${isHome?'Home':'Away'} game vs ${opponent||'TBD'} (${buf}h buffer)`,
-        }]
-      };
+      const updated={...prev,seasonGames:fn(seasonGamesFrom(prev))};
       if(updated.dynamicScheduling) setTimeout(()=>setSchedule(s=>applyDynamicReschedule(s,members,availability,updated)),0);
       return updated;
     });
   }
+  function addGameWithGrace(gameObj){
+    const {id,date,time,opponent,isHome,team='MBB'}=gameObj;
+    const start=`${date}T${time}`;
+    setSeasonGames(list=>{
+      // Skip duplicates (same id, or same team + start) so re-imports don't double up
+      if(list.some(g=>g.id===id||(g.start===start&&g.team===team))) return list;
+      return [...list,{id,team,opp:opponent||'TBD',home:!!isHome,start}];
+    });
+  }
+  function updateSeasonGame(id,patch){setSeasonGames(list=>list.map(g=>g.id===id?{...g,...patch}:g));}
+  function removeSeasonGame(id){setSeasonGames(list=>list.filter(g=>g.id!==id));}
+  function restoreDefaultGames(){
+    if(!confirm('Replace the game list with the original 2027 schedule?')) return;
+    setSettings(prev=>{const n={...prev};delete n.seasonGames;return n;});
+  }
 
   function addGame(){
     if(!newGame.date||!newGame.time) return;
-    addGameWithGrace({id:`game_${Date.now()}`,date:newGame.date,time:newGame.time,opponent:newGame.opponent,isHome:newGame.isHome==='true'});
-    setNewGame({date:'',time:'',opponent:'',isHome:'true'});
+    addGameWithGrace({id:`game_${Date.now()}`,date:newGame.date,time:newGame.time,opponent:newGame.opponent,isHome:newGame.isHome==='true',team:newGame.team});
+    setNewGame({date:'',time:'',opponent:'',isHome:'true',team:newGame.team});
   }
+
+  // Night pairs
+  const pairsOn=!!settings.nightPairsEnabled;
+  const nightPairs=savedNightPairs(settings,members);
+  const pairedIds=new Set(nightPairs.flatMap(p=>[p.a,p.b]));
+  function addPair(){
+    const {a,b,mode}=newPair;
+    if(!a||!b||a===b||pairedIds.has(a)||pairedIds.has(b)) return;
+    setSettings(prev=>({...prev,nightPairs:[...savedNightPairs(prev,members),{a,b,mode}]}));
+    setNewPair({a:'',b:'',mode:'prefer'});
+  }
+  function removePair(i){setSettings(prev=>({...prev,nightPairs:savedNightPairs(prev,members).filter((_,j)=>j!==i)}));}
+  function setPairMode(i,mode){setSettings(prev=>({...prev,nightPairs:savedNightPairs(prev,members).map((p,j)=>j===i?{...p,mode}:p)}));}
 
   function removeGame(id){
     setSettings(prev=>({...prev,games:(prev.games||[]).filter(g=>g.id!==id),gracePeriods:(prev.gracePeriods||[]).filter(g=>!g.id.includes(id))}));
@@ -1489,7 +2075,7 @@ function AdminPanel({settings,setSettings,members,setMembers,schedule,setSchedul
       if(!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue;
       if(!/^\d{2}:\d{2}$/.test(time)) continue;
       const isHome=!rest[0]||rest[0].toLowerCase().includes('home');
-      addGameWithGrace({id:`game_bulk_${Date.now()}_${added}`,date,time,opponent,isHome});
+      addGameWithGrace({id:`game_bulk_${Date.now()}_${added}`,date,time,opponent,isHome,team:bulkTeam==='men'?'MBB':'WBB'});
       added++;
     }
     setBulkText('');
@@ -1501,7 +2087,7 @@ function AdminPanel({settings,setSettings,members,setMembers,schedule,setSchedul
     const teamId=bulkTeam==='men'?150:57;
     setEspnStatus('Fetching from ESPN…');
     try {
-      const res=await fetch(`https://site.api.espn.com/apis/site/v2/sports/basketball/${bulkTeam==='men'?'mens':'womens'}-college-basketball/teams/${teamId}/schedule?season=2026`);
+      const res=await fetch(`https://site.api.espn.com/apis/site/v2/sports/basketball/${bulkTeam==='men'?'mens':'womens'}-college-basketball/teams/${teamId}/schedule?season=2027`);
       const data=await res.json();
       const events=data?.events||[];
       let added=0;
@@ -1512,7 +2098,11 @@ function AdminPanel({settings,setSettings,members,setMembers,schedule,setSchedul
         const opponent=opponentComp?.team?.shortDisplayName||'Opponent';
         const isHomeVal=ev.competitions?.[0]?.competitors?.find(c=>c.id===String(teamId))?.homeAway==='home';
         if(!dateStr) continue;
-        addGameWithGrace({id:`game_espn_${ev.id}`,date:dateStr,time:timeStr,opponent,isHome:isHomeVal});
+        // ESPN dates are UTC; convert to local time before saving
+        const local=ev.date?new Date(ev.date):null;
+        const ld=local&&!isNaN(local)?`${local.getFullYear()}-${String(local.getMonth()+1).padStart(2,'0')}-${String(local.getDate()).padStart(2,'0')}`:dateStr;
+        const lt=local&&!isNaN(local)?`${String(local.getHours()).padStart(2,'0')}:${String(local.getMinutes()).padStart(2,'0')}`:timeStr;
+        addGameWithGrace({id:`game_espn_${ev.id}`,date:ld,time:lt,opponent,isHome:isHomeVal,team:bulkTeam==='men'?'MBB':'WBB'});
         added++;
       }
       setEspnStatus(`Imported ${added} game${added!==1?'s':''} from ESPN.`);
@@ -1523,7 +2113,8 @@ function AdminPanel({settings,setSettings,members,setMembers,schedule,setSchedul
 
   function resetAll(){
     if(confirm('Reset ALL data (schedule, availability, trades)?')){
-      setSchedule({});setTrades({});setSettings(DEFAULT_SETTINGS);
+      setSchedule({});setTrades({});setAvailability({});
+      setSettings(prev=>({...DEFAULT_SETTINGS,groupCode:prev.groupCode,adminPin:prev.adminPin}));
     }
   }
 
@@ -1535,7 +2126,23 @@ function AdminPanel({settings,setSettings,members,setMembers,schedule,setSchedul
     </button>
   );
 
-  const nightOpts=SLOT_HOURS.map(h=>({val:h,label:formatHour(h)}));
+
+  if(settings.adminPin&&!pinOk){
+    return (
+      <div className="max-w-sm mx-auto px-3 py-10">
+        <div className="bg-white rounded-xl shadow-sm border border-gray-100 p-6 text-center space-y-3">
+          <h2 className="font-semibold text-blue-900 text-lg" style={{fontFamily:"'Playfair Display',serif"}}>Admin Access</h2>
+          <p className="text-xs text-gray-500">Enter the admin PIN to manage phase, games, grace periods, and members.</p>
+          <input type="password" inputMode="numeric" value={pinInput} autoFocus
+            onChange={e=>setPinInput(e.target.value)} onKeyDown={e=>e.key==='Enter'&&tryPin()}
+            placeholder="PIN"
+            className="w-full border-2 rounded-xl p-3 text-center text-xl font-bold tracking-widest text-blue-900 outline-none focus:border-blue-400"/>
+          {pinError&&<p className="text-red-500 text-xs">Incorrect PIN.</p>}
+          <button onClick={tryPin} className="w-full py-2.5 rounded-xl font-semibold text-white hover:opacity-90" style={{background:'var(--duke-blue)'}}>Unlock</button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="max-w-5xl mx-auto px-3 py-4 space-y-4">
@@ -1543,6 +2150,7 @@ function AdminPanel({settings,setSettings,members,setMembers,schedule,setSchedul
         {sectionBtn('phase','Phase & Rules')}
         {sectionBtn('games','Games')}
         {sectionBtn('grace','Grace')}
+        {sectionBtn('pairs','Night pairs')}
         {sectionBtn('pchecks','P-Checks')}
         {sectionBtn('members','Members')}
         {sectionBtn('sync','Sync')}
@@ -1562,44 +2170,33 @@ function AdminPanel({settings,setSettings,members,setMembers,schedule,setSchedul
             </div>
             <div>
               <label className="text-sm text-gray-600 font-medium block mb-1.5">Current Phase</label>
-              <select value={settings.currentPhase} onChange={e=>updateSetting({currentPhase:e.target.value})}
+              <select value={settings.phaseMode==='manual'?settings.currentPhase:'auto'}
+                onChange={e=>updateSetting(e.target.value==='auto'?{phaseMode:'auto'}:{phaseMode:'manual',currentPhase:e.target.value})}
                 className="w-full border rounded-xl p-2.5 text-sm">
-                <option value="black">Black Tenting — 2 day / 10 night</option>
-                <option value="blue">Blue Tenting — 1 day / 6 night</option>
-                <option value="white">White / Flex Tenting — 1 day / 2 night</option>
+                <option value="auto">Automatic, follows the 2027 dates</option>
+                {SEASON_2027.phases.map(p=><option key={p.id} value={p.id}>{p.name}, {p.day} day / {p.night} night (all dates)</option>)}
               </select>
+              <p className="text-xs text-gray-400 mt-1">Automatic: Black Jan 10, Blue Jan 19, White Jan 28 to Feb 7. Pick a phase only to override the dates.</p>
             </div>
             <div>
               <label className="text-sm text-gray-600 font-medium block mb-1.5">Game Date (UNC)</label>
-              <input type="date" value={settings.gameDate||''} onChange={e=>updateSetting({gameDate:e.target.value})} className="w-full border rounded-xl p-2.5 text-sm"/>
+              <input type="date" value={settings.gameDate&&settings.gameDate>='2027'?settings.gameDate:SEASON_2027.uncGame.slice(0,10)} onChange={e=>updateSetting({gameDate:e.target.value})} className="w-full border rounded-xl p-2.5 text-sm"/>
+              <p className="text-xs text-gray-400 mt-1">Default: Sat Feb 13, 2027, 5:30 PM at Cameron.</p>
+            </div>
+            <div>
+              <label className="text-sm text-gray-600 font-medium block mb-1.5">Admin PIN (optional)</label>
+              <input type="text" inputMode="numeric" value={settings.adminPin||''} maxLength={8}
+                onChange={e=>updateSetting({adminPin:e.target.value})}
+                className="w-full border rounded-xl p-2.5 text-sm" placeholder="Leave blank for no PIN"/>
+              <p className="text-xs text-gray-400 mt-1">Members must enter this PIN to open the Admin tab. Deters accidents, not attackers.</p>
             </div>
           </div>
 
-          {/* Night window */}
-          <div className="rounded-xl p-4 bg-indigo-50 border border-indigo-100 space-y-3">
-            <div>
-              <div className="font-semibold text-indigo-900 text-sm" style={{fontFamily:"'Playfair Display',serif"}}>Night Shift Window</div>
-              <p className="text-xs text-indigo-600 mt-0.5">Official K-Ville policy: 2:30 AM – 7:00 AM. Adjust only if your tent captain specifies otherwise.</p>
-            </div>
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="text-xs text-indigo-700 font-medium block mb-1">Night starts at</label>
-                <select value={settings.nightStartHour??2} onChange={e=>updateSetting({nightStartHour:+e.target.value})}
-                  className="w-full border rounded-lg p-2 text-sm">
-                  {nightOpts.map(o=><option key={o.val} value={o.val}>{o.label}</option>)}
-                </select>
-              </div>
-              <div>
-                <label className="text-xs text-indigo-700 font-medium block mb-1">Night ends before</label>
-                <select value={settings.nightEndHour??6} onChange={e=>updateSetting({nightEndHour:+e.target.value})}
-                  className="w-full border rounded-lg p-2 text-sm">
-                  {nightOpts.map(o=><option key={o.val} value={o.val}>{o.label}</option>)}
-                </select>
-              </div>
-            </div>
-            <p className="text-xs text-indigo-500">
-              Current night slots: {SLOT_HOURS.filter(h=>isNightSlot(h,settings)).map(h=>formatHour(h)).join(', ')||'none'}
-            </p>
+          {/* Night hours */}
+          <div className="rounded-xl p-4 bg-indigo-50 border border-indigo-100 space-y-1.5">
+            <div className="font-semibold text-indigo-900 text-sm" style={{fontFamily:"'Playfair Display',serif"}}>Night Hours <ConfirmTag/></div>
+            <p className="text-xs text-indigo-700">Sun through Thu nights: 1:00 to 7:00 AM. Fri and Sat nights: 2:30 to 7:00 AM.</p>
+            <p className="text-xs text-indigo-500">A 2-hour block uses the highest headcount needed at any point inside it, so weeknight 12 to 2 AM and every 6 to 8 AM block count as night.</p>
           </div>
 
           {/* Dynamic scheduling toggle */}
@@ -1613,31 +2210,32 @@ function AdminPanel({settings,setSettings,members,setMembers,schedule,setSchedul
               </div>
               <button onClick={()=>updateSetting({dynamicScheduling:!settings.dynamicScheduling})}
                 className={`shrink-0 w-12 h-6 rounded-full transition-colors relative ${settings.dynamicScheduling?'bg-blue-900':'bg-gray-300'}`}>
-                <span className={`absolute top-0.5 w-5 h-5 rounded-full bg-white shadow transition-transform ${settings.dynamicScheduling?'translate-x-6':'translate-x-0.5'}`}/>
+                <span className={`absolute top-0.5 left-0 w-5 h-5 rounded-full bg-white shadow transition-transform ${settings.dynamicScheduling?'translate-x-6':'translate-x-0.5'}`}/>
               </button>
             </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             {Object.entries(PHASES).map(([key,p])=>(
-              <button key={key} onClick={()=>updateSetting({currentPhase:key})}
-                className={`rounded-xl p-3.5 text-left border-2 transition-all ${settings.currentPhase===key?'border-blue-500 shadow-md':'border-transparent'}`}
+              <button key={key} onClick={()=>updateSetting({phaseMode:'manual',currentPhase:key})}
+                className={`rounded-xl p-3.5 text-left border-2 transition-all ${currentPhaseId()===key?'border-blue-500 shadow-md':'border-transparent'}`}
                 style={{background:key==='white'?'#f9fafb':p.bg+'22'}}>
                 <div className="font-semibold text-sm" style={{color:key==='white'?'#1f2937':p.bg,fontFamily:"'Playfair Display',serif"}}>{p.label}</div>
                 <div className="text-xs text-gray-500 mt-1.5 space-y-0.5">
                   <div>Day: {p.dayRequired} person{p.dayRequired>1?'s':''}</div>
                   <div>Night: {p.nightRequired} persons</div>
+                  <div>{formatDate(p.start)} {formatClock(p.start)} to {formatDate(p.end)} {formatClock(p.end)} <ConfirmTag/></div>
                 </div>
-                {settings.currentPhase===key&&<div className="mt-2 text-xs font-semibold text-blue-600">Active</div>}
+                {currentPhaseId()===key&&<div className="mt-2 text-xs font-semibold text-blue-600">Active{settings.phaseMode==='manual'?' (override)':''}</div>}
               </button>
             ))}
           </div>
 
           <div className="text-xs text-gray-400 bg-gray-50 rounded-lg p-3 space-y-1">
-            <div className="font-semibold text-gray-500">Official K-Ville Rules</div>
-            <div>· Each tent max 12 members · 1 missed check allowed per period · Night: 2:30 AM – 7:00 AM</div>
-            <div>· Weather grace: below 25F, snow over 2in, wind over 35mph, lightning within 6 miles</div>
-            <div>· P-Checks: 5 calls over 2 nights before game — need 3 of 5 for wristband</div>
+            <div className="font-semibold text-gray-500">K-Ville Rules (full list on the Rules tab)</div>
+            <div>· Each tent max 12 members · 1 missed check allowed per phase · Night: Sun-Thu 1:00-7:00 AM, Fri-Sat 2:30-7:00 AM</div>
+            <div>· Weather grace: 32°F or colder, snow over 2 in., wind over 35 mph, lightning within 6 miles, severe warnings, ice, school closure</div>
+            <div>· P-Checks: 5 called, need 3 of 5 for a wristband (date TBA) <ConfirmTag/></div>
           </div>
         </div>
       )}
@@ -1647,13 +2245,16 @@ function AdminPanel({settings,setSettings,members,setMembers,schedule,setSchedul
         <div className="bg-white rounded-xl shadow-sm border border-gray-100 p-5 space-y-5">
           <div>
             <h2 className="font-semibold text-blue-900 text-lg" style={{fontFamily:"'Playfair Display',serif"}}>Game Schedule</h2>
-            <p className="text-xs text-gray-500 mt-1">Games auto-create grace periods: 2h buffer for home games, 1h for away.</p>
+            <p className="text-xs text-gray-500 mt-1">Men's and women's 2026-27 games. Each game sets grace automatically: 2 hours before and after home games, 1 hour before and after away games (game length counted as 2 hours). Edit any game below.</p>
           </div>
 
           {/* Manual add */}
           <div className="space-y-2">
             <div className="text-sm font-medium text-gray-600">Add a single game</div>
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+              <select value={newGame.team} onChange={e=>setNewGame(p=>({...p,team:e.target.value}))} className="border rounded-xl p-2 text-sm">
+                <option value="MBB">Men's</option><option value="WBB">Women's</option>
+              </select>
               <input type="date" value={newGame.date} onChange={e=>setNewGame(p=>({...p,date:e.target.value}))} className="border rounded-xl p-2 text-sm"/>
               <input type="time" value={newGame.time} onChange={e=>setNewGame(p=>({...p,time:e.target.value}))} className="border rounded-xl p-2 text-sm"/>
               <input value={newGame.opponent} placeholder="Opponent" onChange={e=>setNewGame(p=>({...p,opponent:e.target.value}))} className="border rounded-xl p-2 text-sm"/>
@@ -1680,10 +2281,10 @@ function AdminPanel({settings,setSettings,members,setMembers,schedule,setSchedul
               {espnStatus&&<span className="text-xs text-gray-500">{espnStatus}</span>}
             </div>
             <div className="relative">
-              <div className="text-xs text-gray-400 mb-1 font-medium">Or paste a schedule (CSV: date, time, opponent, home/away — one per line)</div>
+              <div className="text-xs text-gray-400 mb-1 font-medium">Or paste a schedule (CSV: date, time, opponent, home/away, one per line)</div>
               <textarea value={bulkText} onChange={e=>setBulkText(e.target.value)} rows={4}
                 className="w-full border rounded-xl p-2 text-xs font-mono"
-                placeholder={'2026-01-10, 19:00, Notre Dame, home\n2026-01-14, 21:00, Wake Forest, away'}/>
+                placeholder={'2027-01-13, 21:00, Stanford, home\n2027-01-16, 19:00, Boston College, away'}/>
               <button onClick={parseBulkGames}
                 className="mt-1.5 text-sm px-3 py-1.5 rounded-xl text-white font-semibold hover:opacity-90" style={{background:'var(--duke-blue)'}}>
                 Add All Games
@@ -1691,22 +2292,108 @@ function AdminPanel({settings,setSettings,members,setMembers,schedule,setSchedul
             </div>
           </div>
 
-          {(settings.games||[]).length===0
-            ?<p className="text-gray-400 text-sm">No games added yet.</p>
+          <div className="flex items-center justify-between">
+            <div className="text-sm font-medium text-gray-600">2027 games ({seasonGames.length})</div>
+            <button onClick={restoreDefaultGames} className="text-xs text-gray-400 hover:text-gray-600 underline">Restore original 2027 list</button>
+          </div>
+          {seasonGames.length===0
+            ?<p className="text-gray-400 text-sm">No games in the list.</p>
             :<div className="space-y-1.5">
+              {seasonGames.map(g=>(
+                <div key={g.id||g.start+g.opp} className={`flex flex-wrap items-center gap-2 p-2 rounded-xl text-sm border ${g.home?'bg-blue-50 border-blue-100':'bg-gray-50 border-gray-100'}`}>
+                  <select value={g.team} onChange={e=>updateSeasonGame(g.id,{team:e.target.value})} className="border rounded-lg p-1 text-xs bg-white">
+                    <option value="MBB">Men's</option><option value="WBB">Women's</option>
+                  </select>
+                  <select value={g.home?'home':'away'} onChange={e=>updateSeasonGame(g.id,{home:e.target.value==='home'})} className="border rounded-lg p-1 text-xs bg-white">
+                    <option value="home">vs (home)</option><option value="away">@ (away)</option>
+                  </select>
+                  <input value={g.opp||''} onChange={e=>updateSeasonGame(g.id,{opp:e.target.value})} className="border rounded-lg p-1 text-xs w-32 bg-white"/>
+                  <input type="datetime-local" value={g.start||''} onChange={e=>e.target.value&&updateSeasonGame(g.id,{start:e.target.value})} className="border rounded-lg p-1 text-xs bg-white"/>
+                  {g.note&&<span className="text-xs text-gray-400 italic">{g.note}</span>}
+                  <button onClick={()=>removeSeasonGame(g.id)} className="text-red-400 hover:text-red-600 text-xs ml-auto">Remove</button>
+                </div>
+              ))}
+            </div>
+          }
+          {(settings.games||[]).length>0&&(
+            <div className="space-y-1.5">
+              <div className="text-sm font-medium text-gray-600">Games added before the 2027 update</div>
+              <p className="text-xs text-gray-400">These keep their original grace periods. Remove any you no longer need.</p>
               {(settings.games||[]).map(g=>(
                 <div key={g.id} className="flex items-center justify-between p-2.5 bg-gray-50 rounded-xl text-sm border border-gray-100">
                   <span>
                     <span className="font-medium text-blue-900">{g.isHome===true||g.isHome==='true'?'Home':'Away'}</span>
                     {' vs '}<strong>{g.opponent||'TBD'}</strong>
                     {' · '}{formatDate(g.date)} {g.time}
-                    <span className="text-gray-400 ml-2">(grace auto-set)</span>
                   </span>
                   <button onClick={()=>removeGame(g.id)} className="text-red-400 hover:text-red-600 text-xs ml-3">Remove</button>
                 </div>
               ))}
             </div>
+          )}
+        </div>
+      )}
+
+      {/* Night pairs */}
+      {section==='pairs'&&(
+        <div className="bg-white rounded-xl shadow-sm border border-gray-100 p-5 space-y-4">
+          <div>
+            <h2 className="font-semibold text-blue-900 text-lg" style={{fontFamily:"'Playfair Display',serif"}}>Night pairs</h2>
+            <p className="text-xs text-gray-500 mt-1">Optional. Link two members so the generator puts them on the same night blocks. Day blocks are not affected. Each member can be in one pair. The tent's headcount always comes first: if keeping a pair together would leave the tent short, the generator schedules someone solo and flags that block.</p>
+          </div>
+          <div className={`rounded-xl p-4 border-2 transition-colors ${pairsOn?'bg-blue-50 border-blue-300':'bg-gray-50 border-gray-200'}`}>
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <div className="font-semibold text-blue-900 text-sm" style={{fontFamily:"'Playfair Display',serif"}}>Use night pairs</div>
+                <p className="text-xs text-gray-500 mt-0.5">{pairsOn?'On. The generator keeps pairs together at night.':'Off. The generator ignores pairs. Saved pairs are kept for later.'}</p>
+              </div>
+              <button onClick={()=>updateSetting({nightPairsEnabled:!pairsOn})} aria-label="Use night pairs"
+                className={`shrink-0 w-12 h-6 rounded-full transition-colors relative ${pairsOn?'bg-blue-900':'bg-gray-300'}`}>
+                <span className={`absolute top-0.5 left-0 w-5 h-5 rounded-full bg-white shadow transition-transform ${pairsOn?'translate-x-6':'translate-x-0.5'}`}/>
+              </button>
+            </div>
+          </div>
+          {pairsOn&&(<>
+          <div className="grid grid-cols-1 sm:grid-cols-4 gap-2 items-end">
+            {['a','b'].map((k,i)=>(
+              <div key={k}>
+                <label className="text-xs text-gray-500 font-medium block mb-1">Member {i+1}</label>
+                <select value={newPair[k]} onChange={e=>setNewPair(p=>({...p,[k]:e.target.value}))} className="w-full border rounded-xl p-2 text-sm">
+                  <option value="">Choose…</option>
+                  {members.filter(m=>!pairedIds.has(m.id)&&m.id!==newPair[k==='a'?'b':'a']).map(m=><option key={m.id} value={m.id}>{m.name}</option>)}
+                </select>
+              </div>
+            ))}
+            <div>
+              <label className="text-xs text-gray-500 font-medium block mb-1">Mode</label>
+              <select value={newPair.mode} onChange={e=>setNewPair(p=>({...p,mode:e.target.value}))} className="w-full border rounded-xl p-2 text-sm">
+                {Object.entries(NIGHT_PAIR_MODES).map(([v,l])=><option key={v} value={v}>{l}</option>)}
+              </select>
+            </div>
+            <button onClick={addPair} disabled={!newPair.a||!newPair.b||newPair.a===newPair.b}
+              className="py-2 rounded-xl font-semibold text-white text-sm hover:opacity-90 disabled:opacity-40" style={{background:'var(--duke-blue)'}}>Add pair</button>
+          </div>
+          {nightPairs.length===0
+            ?<p className="text-gray-400 text-sm">No night pairs yet.</p>
+            :<div className="space-y-2">
+              {nightPairs.map((p,i)=>{
+                const ma=members.find(m=>m.id===p.a),mb=members.find(m=>m.id===p.b);
+                return (
+                  <div key={p.a+p.b} className="flex flex-wrap items-center gap-2 p-2.5 border border-gray-100 rounded-xl">
+                    <AvatarChip member={ma} size={26}/><span className="text-sm font-medium text-blue-900">{ma?.name}</span>
+                    <PairLinkIcon size={13}/>
+                    <AvatarChip member={mb} size={26}/><span className="text-sm font-medium text-blue-900">{mb?.name}</span>
+                    <select value={p.mode} onChange={e=>setPairMode(i,e.target.value)} className="ml-auto border rounded-lg p-1 text-xs">
+                      {Object.entries(NIGHT_PAIR_MODES).map(([v,l])=><option key={v} value={v}>{l}</option>)}
+                    </select>
+                    <button onClick={()=>removePair(i)} className="text-red-400 hover:text-red-600 text-xs">Remove</button>
+                  </div>
+                );
+              })}
+            </div>
           }
+          <p className="text-xs text-gray-400">Regenerate the schedule after changing pairs. Blocks that already have people are kept, so clear a week first to rebuild it.</p>
+          </>)}
         </div>
       )}
 
@@ -1721,7 +2408,7 @@ function AdminPanel({settings,setSettings,members,setMembers,schedule,setSchedul
             </div>
           </div>
           <p className="text-xs text-gray-400">
-            During grace no checks are called. Post-check grace (1h after each check) should be added manually here.
+            During grace no checks are called. Game grace is set automatically from the game list. Add post-check grace (1 hour after each check) and Head LM grace here. Weather grace applies at 32°F or colder, over 2 in. of snow, winds over 35 mph, lightning within 6 miles, severe warnings, ice, or a school closure.
             {settings.dynamicScheduling&&' Live mode will auto-adjust when grace changes.'}
           </p>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
@@ -1821,7 +2508,7 @@ function AdminPanel({settings,setSettings,members,setMembers,schedule,setSchedul
             <h2 className="font-semibold text-blue-900 text-lg" style={{fontFamily:"'Playfair Display',serif"}}>Multi-User Sync</h2>
             {FIREBASE_CONFIG
               ?<div className="bg-green-50 border border-green-200 rounded-xl p-3 mt-2 text-sm text-green-700">Firebase connected. All members sync in real-time.</div>
-              :<div className="bg-amber-50 border border-amber-200 rounded-xl p-3 mt-2 text-sm text-amber-700"><strong>Local mode</strong> — data is only on this device. Follow the steps below to share with your group.</div>}
+              :<div className="bg-amber-50 border border-amber-200 rounded-xl p-3 mt-2 text-sm text-amber-700"><strong>Local mode:</strong> data is only on this device. Follow the steps below to share with your group.</div>}
           </div>
           {settings.groupCode&&(
             <div className="rounded-xl border-2 border-blue-200 bg-blue-50 p-4 text-center">
@@ -1836,11 +2523,15 @@ function AdminPanel({settings,setSettings,members,setMembers,schedule,setSchedul
           )}
           <ol className="list-decimal list-inside space-y-2 text-sm text-gray-600">
             <li>Create a free Firebase project at <a href="https://console.firebase.google.com" target="_blank" rel="noreferrer" className="text-blue-600 underline">console.firebase.google.com</a></li>
-            <li>Build → Realtime Database → Create database → Start in test mode</li>
+            <li>Build → Realtime Database → Create database (locked mode)</li>
+            <li>In the Rules tab, paste the security rules from the project README (they scope access to groups whose code you know, and prevent listing all groups)</li>
             <li>Project Settings → Your apps → Add a Web app → copy the config object</li>
-            <li>Open this file in a text editor, find <code className="bg-gray-100 px-1 rounded text-xs">const FIREBASE_CONFIG = null;</code> near the top, replace null with your config</li>
+            <li>Open this file in a text editor and replace the <code className="bg-gray-100 px-1 rounded text-xs">FIREBASE_CONFIG</code> object near the top with your config</li>
             <li>Host on <a href="https://pages.github.com" target="_blank" rel="noreferrer" className="text-blue-600 underline">GitHub Pages</a> or <a href="https://netlify.com" target="_blank" rel="noreferrer" className="text-blue-600 underline">Netlify</a> and share the URL</li>
           </ol>
+          <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-xs text-amber-700">
+            <strong>Do not use "test mode" rules.</strong> Test mode makes every group's data publicly readable and writable, and it auto-expires after 30 days, so sync will silently stop working.
+          </div>
           <div className="bg-gray-50 rounded-xl p-3 text-xs text-gray-500">
             <strong>Export backup:</strong>
             <button onClick={()=>{
@@ -1862,11 +2553,14 @@ function App() {
   const [groupCode,    setGroupCode]    = usePersist('groupCode',    null);
   const [currentUser,  setCurrentUser]  = usePersist('currentUser',  null);
   const [view,         setView]         = useState('dashboard');
-  const [members,      setMembers]      = useGroupSync(groupCode, 'members',      DEFAULT_MEMBERS);
-  const [settings,     setSettings]     = useGroupSync(groupCode, 'settings',     DEFAULT_SETTINGS);
-  const [availability, setAvailability] = useGroupSync(groupCode, 'availability', {});
-  const [schedule,     setSchedule]     = useGroupSync(groupCode, 'schedule',     {});
-  const [trades,       setTrades]       = useGroupSync(groupCode, 'trades',       {});
+  const [members,      setMembers]                  = useGroupSync(groupCode, 'members',      DEFAULT_MEMBERS);
+  const [settings,     setSettings]                 = useGroupSync(groupCode, 'settings',     DEFAULT_SETTINGS);
+  const [availability, setAvailability, setAvailChild]    = useGroupSync(groupCode, 'availability', {});
+  const [schedule,     setSchedule,     setScheduleChild] = useGroupSync(groupCode, 'schedule',     {});
+  const [trades,       setTrades,       setTradeChild]    = useGroupSync(groupCode, 'trades',       {});
+
+  // Keep the season helpers (phase override, game grace, custom grace, night pairs) in step with settings.
+  syncSeasonState(settings);
 
   // Update document title to team name
   useEffect(()=>{ document.title = (settings.teamName||'K-Ville')+' Scheduler'; },[settings.teamName]);
@@ -1887,7 +2581,7 @@ function App() {
   if(!groupCode) return <GroupScreen onGroup={code=>{setGroupCode(code);setCurrentUser(null);}}/>;
   if(!currentUser) return <LoginScreen members={members} settings={settings} onLogin={setCurrentUser} groupCode={groupCode}/>;
 
-  const shared = { members, setMembers, settings, setSettings, availability, setAvailability, schedule, setSchedule, trades, setTrades, currentUser, setView, groupCode };
+  const shared = { members, setMembers, settings, setSettings, availability, setAvailability, setAvailChild, schedule, setSchedule, setScheduleChild, trades, setTrades, setTradeChild, currentUser, setView, groupCode };
 
   return (
     <div className="min-h-screen" style={{background:'#f1f5f9'}}>
@@ -1897,6 +2591,8 @@ function App() {
         {view==='availability' && <AvailabilityGrid {...shared}/>}
         {view==='schedule'     && <ScheduleView {...shared}/>}
         {view==='trades'       && <TradeBoard   {...shared}/>}
+        {view==='calendar'     && <CalendarView {...shared}/>}
+        {view==='rules'        && <RulesView    {...shared}/>}
         {view==='roster'       && <MemberRoster {...shared}/>}
         {view==='profile'      && <MyProfile    {...shared}/>}
         {view==='admin'        && <AdminPanel   {...shared}/>}
